@@ -1,0 +1,434 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrosshairShape {
+    Cross,
+    TShape,
+    Dot,
+    Circle,
+    CrossCircle,
+    Diagonal,
+    Chevron,
+    Bracket,
+    CustomImage,
+}
+
+impl CrosshairShape {
+    pub const ALL: &'static [CrosshairShape] = &[
+        CrosshairShape::Cross,
+        CrosshairShape::TShape,
+        CrosshairShape::Dot,
+        CrosshairShape::Circle,
+        CrosshairShape::CrossCircle,
+        CrosshairShape::Diagonal,
+        CrosshairShape::Chevron,
+        CrosshairShape::Bracket,
+        CrosshairShape::CustomImage,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CrosshairShape::Cross => "Classic Cross (+)",
+            CrosshairShape::TShape => "T-Shape",
+            CrosshairShape::Dot => "Center Dot",
+            CrosshairShape::Circle => "Circle",
+            CrosshairShape::CrossCircle => "Cross + Circle",
+            CrosshairShape::Diagonal => "Diagonal (X)",
+            CrosshairShape::Chevron => "Chevron (^)",
+            CrosshairShape::Bracket => "Brackets [ ]",
+            CrosshairShape::CustomImage => "Custom Image (PNG)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DotShape {
+    Circle,
+    Square,
+}
+
+impl DotShape {
+    pub fn label(self) -> &'static str {
+        match self {
+            DotShape::Circle => "Round",
+            DotShape::Square => "Square",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CrosshairStyle {
+    pub shape: CrosshairShape,
+    /// Primary RGBA color (0..=255 per channel).
+    pub color: [u8; 4],
+    /// Global opacity multiplier (0.05..=1.0).
+    pub opacity: f32,
+    /// Line/arm length in pixels.
+    pub length: f32,
+    /// Stroke thickness in pixels.
+    pub thickness: f32,
+    /// Distance from center to start of lines/arms in pixels.
+    pub gap: f32,
+    /// Radius used for Circle, CrossCircle, and Bracket shapes.
+    pub circle_radius: f32,
+    /// Rotation angle in degrees.
+    pub rotation_deg: f32,
+    /// Draw dark/colored outline behind the crosshair for readability.
+    pub outline_enabled: bool,
+    pub outline_thickness: f32,
+    pub outline_color: [u8; 4],
+    /// Optional center dot (available on any non-image shape).
+    pub center_dot: bool,
+    pub center_dot_size: f32,
+    pub center_dot_shape: DotShape,
+    /// Rounded vs sharp line ends.
+    pub rounded_caps: bool,
+    /// Path to a user-selected image file for `CrosshairShape::CustomImage`.
+    pub custom_image_path: Option<String>,
+    /// Target maximum dimension in pixels for custom image rendering.
+    pub custom_image_size: f32,
+    /// Optional tint overlay for custom monochrome PNG crosshairs.
+    pub custom_image_tint_enabled: bool,
+}
+
+impl Default for CrosshairStyle {
+    fn default() -> Self {
+        Self {
+            shape: CrosshairShape::Cross,
+            color: [0, 255, 195, 255],
+            opacity: 1.0,
+            length: 10.0,
+            thickness: 2.0,
+            gap: 4.0,
+            circle_radius: 14.0,
+            rotation_deg: 0.0,
+            outline_enabled: true,
+            outline_thickness: 1.5,
+            outline_color: [0, 0, 0, 220],
+            center_dot: false,
+            center_dot_size: 2.5,
+            center_dot_shape: DotShape::Circle,
+            rounded_caps: false,
+            custom_image_path: None,
+            custom_image_size: 48.0,
+            custom_image_tint_enabled: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HotkeyConfig {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// Windows Virtual-Key code (e.g. `b'X' as u32` = 0x58).
+    pub vk_code: u32,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            vk_code: b'X' as u32,
+        }
+    }
+}
+
+impl HotkeyConfig {
+    pub fn display_string(&self) -> String {
+        let mut parts = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        let key_name = vk_code_label(self.vk_code);
+        parts.push(key_name);
+        parts.join("+")
+    }
+}
+
+pub const HOTKEY_CHOICES: &[(u32, &str)] = &[
+    (0x58, "X"),
+    (0x43, "C"),
+    (0x5A, "Z"),
+    (0x48, "H"),
+    (0x54, "T"),
+    (0x56, "V"),
+    (0x4B, "K"),
+    (0x4D, "M"),
+    (0x4F, "O"),
+    (0x50, "P"),
+    (0x70, "F1"),
+    (0x71, "F2"),
+    (0x72, "F3"),
+    (0x73, "F4"),
+    (0x74, "F5"),
+    (0x75, "F6"),
+    (0x76, "F7"),
+    (0x77, "F8"),
+    (0x78, "F9"),
+    (0x79, "F10"),
+    (0x7A, "F11"),
+    (0x7B, "F12"),
+    (0x2D, "Insert"),
+    (0x24, "Home"),
+    (0x23, "End"),
+    (0x13, "Pause"),
+];
+
+pub fn vk_code_label(vk: u32) -> &'static str {
+    HOTKEY_CHOICES
+        .iter()
+        .find(|(code, _)| *code == vk)
+        .map(|(_, label)| *label)
+        .unwrap_or("Key")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Preset {
+    pub name: String,
+    pub style: CrosshairStyle,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub overlay_enabled: bool,
+    /// Windows display device name, e.g. `\\.\DISPLAY1`. `None` uses the primary monitor.
+    pub selected_monitor: Option<String>,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub style: CrosshairStyle,
+    pub hotkey: HotkeyConfig,
+    pub minimize_to_tray_on_close: bool,
+    pub keep_on_top_reinforce: bool,
+    pub custom_presets: Vec<Preset>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            overlay_enabled: true,
+            selected_monitor: None,
+            offset_x: 0,
+            offset_y: 0,
+            style: CrosshairStyle::default(),
+            hotkey: HotkeyConfig::default(),
+            minimize_to_tray_on_close: true,
+            keep_on_top_reinforce: true,
+            custom_presets: Vec::new(),
+        }
+    }
+}
+
+pub fn builtin_presets() -> Vec<Preset> {
+    vec![
+        Preset {
+            name: "Valorant Cyan".into(),
+            builtin: true,
+            style: CrosshairStyle {
+                shape: CrosshairShape::Cross,
+                color: [0, 255, 225, 255],
+                length: 6.0,
+                thickness: 2.0,
+                gap: 3.0,
+                outline_enabled: true,
+                outline_thickness: 1.0,
+                outline_color: [0, 0, 0, 230],
+                center_dot: false,
+                ..CrosshairStyle::default()
+            },
+        },
+        Preset {
+            name: "CS2 Classic Green".into(),
+            builtin: true,
+            style: CrosshairStyle {
+                shape: CrosshairShape::Cross,
+                color: [60, 255, 60, 255],
+                length: 10.0,
+                thickness: 2.0,
+                gap: 4.0,
+                outline_enabled: true,
+                outline_thickness: 1.0,
+                outline_color: [0, 0, 0, 200],
+                center_dot: false,
+                ..CrosshairStyle::default()
+            },
+        },
+        Preset {
+            name: "Precision Dot".into(),
+            builtin: true,
+            style: CrosshairStyle {
+                shape: CrosshairShape::Dot,
+                color: [255, 60, 120, 255],
+                center_dot: true,
+                center_dot_size: 4.0,
+                center_dot_shape: DotShape::Circle,
+                outline_enabled: true,
+                outline_thickness: 1.5,
+                outline_color: [0, 0, 0, 240],
+                ..CrosshairStyle::default()
+            },
+        },
+        Preset {
+            name: "T-Style Yellow".into(),
+            builtin: true,
+            style: CrosshairStyle {
+                shape: CrosshairShape::TShape,
+                color: [255, 230, 0, 255],
+                length: 9.0,
+                thickness: 2.0,
+                gap: 3.0,
+                outline_enabled: true,
+                outline_thickness: 1.2,
+                outline_color: [0, 0, 0, 220],
+                center_dot: true,
+                center_dot_size: 2.0,
+                ..CrosshairStyle::default()
+            },
+        },
+        Preset {
+            name: "Tactical Ring".into(),
+            builtin: true,
+            style: CrosshairStyle {
+                shape: CrosshairShape::CrossCircle,
+                color: [255, 255, 255, 255],
+                length: 7.0,
+                thickness: 1.8,
+                gap: 10.0,
+                circle_radius: 13.0,
+                outline_enabled: true,
+                outline_thickness: 1.2,
+                outline_color: [0, 0, 0, 200],
+                center_dot: true,
+                center_dot_size: 2.0,
+                ..CrosshairStyle::default()
+            },
+        },
+        Preset {
+            name: "ACOG Chevron".into(),
+            builtin: true,
+            style: CrosshairStyle {
+                shape: CrosshairShape::Chevron,
+                color: [255, 50, 50, 255],
+                length: 12.0,
+                thickness: 2.2,
+                gap: 0.0,
+                outline_enabled: true,
+                outline_thickness: 1.2,
+                outline_color: [0, 0, 0, 230],
+                center_dot: false,
+                rounded_caps: false,
+                ..CrosshairStyle::default()
+            },
+        },
+        Preset {
+            name: "Shotgun Brackets".into(),
+            builtin: true,
+            style: CrosshairStyle {
+                shape: CrosshairShape::Bracket,
+                color: [255, 180, 40, 255],
+                length: 10.0,
+                thickness: 2.0,
+                circle_radius: 22.0,
+                outline_enabled: true,
+                outline_thickness: 1.2,
+                outline_color: [0, 0, 0, 210],
+                center_dot: true,
+                center_dot_size: 2.5,
+                ..CrosshairStyle::default()
+            },
+        },
+    ]
+}
+
+pub fn parse_hex_color(input: &str, default_alpha: u8) -> Option<[u8; 4]> {
+    let s = input.trim();
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            Some([r * 17, g * 17, b * 17, default_alpha])
+        }
+        4 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            let a = u8::from_str_radix(&hex[3..4], 16).ok()?;
+            Some([r * 17, g * 17, b * 17, a * 17])
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some([r, g, b, default_alpha])
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some([r, g, b, a])
+        }
+        _ => None,
+    }
+}
+
+pub fn format_hex_color(rgba: [u8; 4], include_alpha_if_not_opaque: bool) -> String {
+    if include_alpha_if_not_opaque && rgba[3] != 255 {
+        format!("#{:02X}{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2], rgba[3])
+    } else {
+        format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_formats_hex_colors() {
+        assert_eq!(parse_hex_color("#00FFFF", 255), Some([0, 255, 255, 255]));
+        assert_eq!(parse_hex_color("00ffff", 255), Some([0, 255, 255, 255]));
+        assert_eq!(parse_hex_color("#0fF", 200), Some([0, 255, 255, 200]));
+        assert_eq!(parse_hex_color("#FF0088AA", 255), Some([255, 0, 136, 170]));
+        assert_eq!(parse_hex_color("#ZZZZZZ", 255), None);
+        assert_eq!(parse_hex_color("#12345", 255), None);
+
+        assert_eq!(format_hex_color([0, 255, 255, 255], false), "#00FFFF");
+        assert_eq!(format_hex_color([0, 255, 255, 128], true), "#00FFFF80");
+        assert_eq!(format_hex_color([0, 255, 255, 255], true), "#00FFFF");
+    }
+
+    #[test]
+    fn config_json_roundtrip_preserves_state() {
+        let mut cfg = AppConfig::default();
+        cfg.selected_monitor = Some(r"\\.\DISPLAY2".into());
+        cfg.offset_x = -12;
+        cfg.offset_y = 7;
+        cfg.custom_presets.push(Preset {
+            name: "My Main".into(),
+            style: CrosshairStyle {
+                shape: CrosshairShape::TShape,
+                color: [255, 10, 80, 255],
+                ..CrosshairStyle::default()
+            },
+            builtin: false,
+        });
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let back: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(cfg, back);
+    }
+}
+

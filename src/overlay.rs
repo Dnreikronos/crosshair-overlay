@@ -1,0 +1,706 @@
+use crate::model::HotkeyConfig;
+use crate::renderer::{render_app_icon, RenderedCrosshair};
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone)]
+pub enum OverlayEvent {
+    VisibilityToggled(bool),
+    ShowSettingsWindow,
+    QuitRequested,
+}
+
+#[derive(Clone)]
+pub struct OverlayHandle {
+    shared: Arc<Mutex<OverlayShared>>,
+    #[cfg(windows)]
+    hwnd: Arc<Mutex<isize>>,
+}
+
+struct OverlayShared {
+    visible: bool,
+    center_x: i32,
+    center_y: i32,
+    width: i32,
+    height: i32,
+    bgra_premul: Vec<u8>,
+    hotkey: HotkeyConfig,
+    hotkey_dirty: bool,
+    hotkey_error: Option<String>,
+    keep_on_top_reinforce: bool,
+    events: Vec<OverlayEvent>,
+    egui_ctx: Option<eframe::egui::Context>,
+}
+
+impl OverlayHandle {
+    pub fn spawn(
+        initial_visible: bool,
+        center: (i32, i32),
+        rendered: &RenderedCrosshair,
+        hotkey: HotkeyConfig,
+        keep_on_top_reinforce: bool,
+    ) -> Self {
+        let shared = Arc::new(Mutex::new(OverlayShared {
+            visible: initial_visible,
+            center_x: center.0,
+            center_y: center.1,
+            width: rendered.width as i32,
+            height: rendered.height as i32,
+            bgra_premul: rendered.bgra_premul.clone(),
+            hotkey,
+            hotkey_dirty: true,
+            hotkey_error: None,
+            keep_on_top_reinforce,
+            events: Vec::new(),
+            egui_ctx: None,
+        }));
+
+        #[cfg(windows)]
+        let hwnd_slot = Arc::new(Mutex::new(0isize));
+
+        #[cfg(windows)]
+        {
+            let shared_bg = Arc::clone(&shared);
+            let hwnd_bg = Arc::clone(&hwnd_slot);
+            std::thread::Builder::new()
+                .name("win32-crosshair-overlay".into())
+                .spawn(move || {
+                    win32_impl::run_overlay_thread(shared_bg, hwnd_bg);
+                })
+                .expect("failed to spawn Win32 overlay thread");
+        }
+
+        Self {
+            shared,
+            #[cfg(windows)]
+            hwnd: hwnd_slot,
+        }
+    }
+
+    pub fn set_egui_ctx(&self, ctx: eframe::egui::Context) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.egui_ctx = Some(ctx);
+        }
+    }
+
+    pub fn update_visuals(
+        &self,
+        visible: bool,
+        center: (i32, i32),
+        rendered: &RenderedCrosshair,
+        keep_on_top_reinforce: bool,
+    ) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.visible = visible;
+            s.center_x = center.0;
+            s.center_y = center.1;
+            s.width = rendered.width as i32;
+            s.height = rendered.height as i32;
+            s.bgra_premul.clone_from(&rendered.bgra_premul);
+            s.keep_on_top_reinforce = keep_on_top_reinforce;
+        }
+        self.post_update();
+    }
+
+    pub fn update_hotkey(&self, hotkey: HotkeyConfig) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.hotkey = hotkey;
+            s.hotkey_dirty = true;
+        }
+        self.post_update();
+    }
+
+    pub fn hotkey_error(&self) -> Option<String> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.hotkey_error.clone())
+    }
+
+    pub fn drain_events(&self) -> Vec<OverlayEvent> {
+        if let Ok(mut s) = self.shared.lock() {
+            std::mem::take(&mut s.events)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn shutdown(&self) {
+        #[cfg(windows)]
+        {
+            if let Ok(raw) = self.hwnd.lock() {
+                if *raw != 0 {
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            *raw as windows_sys::Win32::Foundation::HWND,
+                            win32_impl::WM_APP_SHUTDOWN,
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn post_update(&self) {
+        #[cfg(windows)]
+        {
+            if let Ok(raw) = self.hwnd.lock() {
+                if *raw != 0 {
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            *raw as windows_sys::Win32::Foundation::HWND,
+                            win32_impl::WM_APP_UPDATE,
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win32_impl {
+    use super::*;
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+        ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+        GetMessageW, GetWindowLongPtrW, KillTimer, PostQuitMessage, RegisterClassExW,
+        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, GWLP_USERDATA, HICON, HWND_TOPMOST,
+        ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_COMMAND,
+        WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
+    };
+
+    pub const WM_APP_UPDATE: u32 = WM_APP + 1;
+    pub const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
+    const WM_APP_TRAY: u32 = WM_APP + 3;
+
+    const HOTKEY_ID: i32 = 1;
+    const TOPMOST_TIMER_ID: usize = 1;
+    const TRAY_UID: u32 = 1001;
+
+    const MENU_SHOW_SETTINGS: usize = 2001;
+    const MENU_TOGGLE_CROSSHAIR: usize = 2002;
+    const MENU_EXIT: usize = 2003;
+
+    pub const SETTINGS_WINDOW_TITLE: &str = "Crosshair Overlay";
+
+    struct WindowContext {
+        shared: Arc<Mutex<OverlayShared>>,
+        icon_active: HICON,
+        icon_inactive: HICON,
+        tray_added: bool,
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn create_hicon_from_rgba(width: u32, height: u32, rgba: &[u8]) -> HICON {
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = width as i32;
+        bmi.bmiHeader.biHeight = -(height as i32);
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let hdc = GetDC(null_mut());
+        let mut bits: *mut c_void = null_mut();
+        let hbm_color: HBITMAP =
+            CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        ReleaseDC(null_mut(), hdc);
+
+        if hbm_color.is_null() || bits.is_null() {
+            return null_mut();
+        }
+
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize);
+        for i in (0..dst.len()).step_by(4) {
+            dst[i] = rgba[i + 2]; // B
+            dst[i + 1] = rgba[i + 1]; // G
+            dst[i + 2] = rgba[i]; // R
+            dst[i + 3] = rgba[i + 3]; // A
+        }
+
+        let hbm_mask: HBITMAP = CreateBitmap(width as i32, height as i32, 1, 1, null());
+        let ii = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let hicon = CreateIconIndirect(&ii);
+        DeleteObject(hbm_color as _);
+        if !hbm_mask.is_null() {
+            DeleteObject(hbm_mask as _);
+        }
+        hicon
+    }
+
+    unsafe fn make_nid(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_UID;
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_APP_TRAY;
+        nid.hIcon = icon;
+        let tip_w: Vec<u16> = tip.encode_utf16().take(127).collect();
+        for (i, &c) in tip_w.iter().enumerate() {
+            nid.szTip[i] = c;
+        }
+        nid
+    }
+
+    unsafe fn update_tray(hwnd: HWND, ctx: &mut WindowContext, visible: bool, hotkey_label: &str) {
+        let icon = if visible {
+            ctx.icon_active
+        } else {
+            ctx.icon_inactive
+        };
+        let state_text = if visible { "Active" } else { "Hidden" };
+        let tip = format!("Crosshair Overlay ({state_text}) - {hotkey_label}");
+        let nid = make_nid(hwnd, icon, &tip);
+        if !ctx.tray_added {
+            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                ctx.tray_added = true;
+            }
+        } else {
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    unsafe fn remove_tray(hwnd: HWND, ctx: &mut WindowContext) {
+        if ctx.tray_added {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_UID;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            ctx.tray_added = false;
+        }
+    }
+
+    unsafe fn apply_hotkey(hwnd: HWND, shared: &Arc<Mutex<OverlayShared>>) {
+        let (dirty, cfg) = {
+            let Ok(mut s) = shared.lock() else { return };
+            if !s.hotkey_dirty {
+                return;
+            }
+            s.hotkey_dirty = false;
+            (true, s.hotkey.clone())
+        };
+        if !dirty {
+            return;
+        }
+
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+        let mut mods = MOD_NOREPEAT;
+        if cfg.ctrl {
+            mods |= MOD_CONTROL;
+        }
+        if cfg.alt {
+            mods |= MOD_ALT;
+        }
+        if cfg.shift {
+            mods |= MOD_SHIFT;
+        }
+
+        let ok = RegisterHotKey(hwnd, HOTKEY_ID, mods, cfg.vk_code);
+        if let Ok(mut s) = shared.lock() {
+            if ok == 0 {
+                s.hotkey_error = Some(format!(
+                    "Could not register {} (already used by another app)",
+                    cfg.display_string()
+                ));
+            } else {
+                s.hotkey_error = None;
+            }
+            if let Some(egui_ctx) = &s.egui_ctx {
+                egui_ctx.request_repaint();
+            }
+        }
+    }
+
+    unsafe fn apply_overlay_visuals(hwnd: HWND, ctx: &mut WindowContext) {
+        let (visible, cx, cy, w, h, pixels, hotkey_label) = {
+            let Ok(s) = ctx.shared.lock() else { return };
+            (
+                s.visible,
+                s.center_x,
+                s.center_y,
+                s.width,
+                s.height,
+                s.bgra_premul.clone(),
+                s.hotkey.display_string(),
+            )
+        };
+
+        update_tray(hwnd, ctx, visible, &hotkey_label);
+
+        if !visible || w <= 0 || h <= 0 || pixels.len() != (w * h * 4) as usize {
+            ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+
+        let dst_x = cx - w / 2;
+        let dst_y = cy - h / 2;
+
+        let hdc_screen = GetDC(null_mut());
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // top-down DIB
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut bits: *mut c_void = null_mut();
+        let hbitmap = CreateDIBSection(hdc_screen, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if !hbitmap.is_null() && !bits.is_null() {
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
+            let old = SelectObject(hdc_mem, hbitmap as _);
+
+            let pt_dst = POINT { x: dst_x, y: dst_y };
+            let pt_src = POINT { x: 0, y: 0 };
+            let size = SIZE { cx: w, cy: h };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+
+            UpdateLayeredWindow(
+                hwnd,
+                hdc_screen,
+                &pt_dst,
+                &size,
+                hdc_mem,
+                &pt_src,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+
+            SelectObject(hdc_mem, old);
+            DeleteObject(hbitmap as _);
+        }
+
+        DeleteDC(hdc_mem);
+        ReleaseDC(null_mut(), hdc_screen);
+
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            dst_x,
+            dst_y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+
+    unsafe fn wake_settings_window(shared: &Arc<Mutex<OverlayShared>>, event: OverlayEvent) {
+        let egui_ctx = {
+            let Ok(mut s) = shared.lock() else { return };
+            s.events.push(event.clone());
+            s.egui_ctx.clone()
+        };
+
+        // Also locate and reveal the Win32 settings window directly so it reliably restores from tray
+        let title_w = to_wide_null(SETTINGS_WINDOW_TITLE);
+        let ui_hwnd = FindWindowW(null(), title_w.as_ptr());
+
+        match event {
+            OverlayEvent::ShowSettingsWindow => {
+                if !ui_hwnd.is_null() {
+                    ShowWindow(ui_hwnd, SW_SHOW);
+                    ShowWindow(ui_hwnd, SW_RESTORE);
+                    SetForegroundWindow(ui_hwnd);
+                }
+                if let Some(ctx) = egui_ctx {
+                    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                }
+            }
+            OverlayEvent::QuitRequested => {
+                if !ui_hwnd.is_null() {
+                    ShowWindow(ui_hwnd, SW_SHOW);
+                }
+                if let Some(ctx) = egui_ctx {
+                    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                }
+            }
+            OverlayEvent::VisibilityToggled(_) => {
+                if let Some(ctx) = egui_ctx {
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    unsafe fn toggle_visibility(hwnd: HWND, ctx: &mut WindowContext) {
+        let new_vis = {
+            let Ok(mut s) = ctx.shared.lock() else { return };
+            s.visible = !s.visible;
+            s.visible
+        };
+        apply_overlay_visuals(hwnd, ctx);
+        wake_settings_window(&ctx.shared, OverlayEvent::VisibilityToggled(new_vis));
+    }
+
+    unsafe fn show_tray_menu(hwnd: HWND, ctx: &WindowContext) {
+        let (visible, hotkey_label) = {
+            let Ok(s) = ctx.shared.lock() else { return };
+            (s.visible, s.hotkey.display_string())
+        };
+
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+
+        let show_txt = to_wide_null("Show Settings");
+        let toggle_txt = to_wide_null(&format!("Show Crosshair ({hotkey_label})"));
+        let exit_txt = to_wide_null("Exit");
+
+        AppendMenuW(menu, MF_STRING, MENU_SHOW_SETTINGS, show_txt.as_ptr());
+        let check_flag = if visible { MF_CHECKED } else { MF_UNCHECKED };
+        AppendMenuW(
+            menu,
+            MF_STRING | check_flag,
+            MENU_TOGGLE_CROSSHAIR,
+            toggle_txt.as_ptr(),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, MENU_EXIT, exit_txt.as_ptr());
+
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            null(),
+        );
+        DestroyMenu(menu);
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowContext;
+
+        match msg {
+            WM_APP_UPDATE => {
+                if !ptr.is_null() {
+                    let ctx = &mut *ptr;
+                    apply_hotkey(hwnd, &ctx.shared);
+                    apply_overlay_visuals(hwnd, ctx);
+                }
+                0
+            }
+            WM_APP_SHUTDOWN => {
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_HOTKEY => {
+                if wparam == HOTKEY_ID as usize && !ptr.is_null() {
+                    let ctx = &mut *ptr;
+                    toggle_visibility(hwnd, ctx);
+                }
+                0
+            }
+            WM_TIMER => {
+                if wparam == TOPMOST_TIMER_ID && !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let reinforce = ctx
+                        .shared
+                        .lock()
+                        .map(|s| s.visible && s.keep_on_top_reinforce)
+                        .unwrap_or(false);
+                    if reinforce {
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        );
+                    }
+                }
+                0
+            }
+            WM_APP_TRAY => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let ev = (lparam & 0xFFFF) as u32;
+                    if ev == WM_RBUTTONUP {
+                        show_tray_menu(hwnd, ctx);
+                    } else if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
+                        wake_settings_window(&ctx.shared, OverlayEvent::ShowSettingsWindow);
+                    }
+                }
+                0
+            }
+            WM_COMMAND => {
+                if !ptr.is_null() {
+                    let ctx = &mut *ptr;
+                    let cmd = wparam & 0xFFFF;
+                    match cmd {
+                        MENU_SHOW_SETTINGS => {
+                            wake_settings_window(&ctx.shared, OverlayEvent::ShowSettingsWindow);
+                        }
+                        MENU_TOGGLE_CROSSHAIR => {
+                            toggle_visibility(hwnd, ctx);
+                        }
+                        MENU_EXIT => {
+                            wake_settings_window(&ctx.shared, OverlayEvent::QuitRequested);
+                        }
+                        _ => {}
+                    }
+                }
+                0
+            }
+            WM_DESTROY => {
+                KillTimer(hwnd, TOPMOST_TIMER_ID);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+                if !ptr.is_null() {
+                    let mut ctx = Box::from_raw(ptr);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    remove_tray(hwnd, &mut ctx);
+                    if !ctx.icon_active.is_null() {
+                        DestroyIcon(ctx.icon_active);
+                    }
+                    if !ctx.icon_inactive.is_null() {
+                        DestroyIcon(ctx.icon_inactive);
+                    }
+                }
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub fn run_overlay_thread(shared: Arc<Mutex<OverlayShared>>, hwnd_slot: Arc<Mutex<isize>>) {
+        unsafe {
+            let hinstance = GetModuleHandleW(null());
+            let class_name = to_wide_null("CrosshairOverlayLayeredWnd");
+
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: null_mut(),
+                hCursor: null_mut(),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: class_name.as_ptr(),
+                hIconSm: null_mut(),
+            };
+            RegisterClassExW(&wc);
+
+            let ex_style = WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE;
+
+            let hwnd = CreateWindowExW(
+                ex_style,
+                class_name.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                256,
+                256,
+                null_mut(),
+                null_mut(),
+                hinstance,
+                null(),
+            );
+
+            if hwnd.is_null() {
+                return;
+            }
+
+            let (iw, ih, active_rgba) = render_app_icon(true);
+            let (_, _, inactive_rgba) = render_app_icon(false);
+            let icon_active = create_hicon_from_rgba(iw, ih, &active_rgba);
+            let icon_inactive = create_hicon_from_rgba(iw, ih, &inactive_rgba);
+
+            let mut ctx = Box::new(WindowContext {
+                shared: Arc::clone(&shared),
+                icon_active,
+                icon_inactive,
+                tray_added: false,
+            });
+
+            apply_hotkey(hwnd, &ctx.shared);
+            apply_overlay_visuals(hwnd, &mut ctx);
+
+            let ctx_ptr = Box::into_raw(ctx);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+
+            if let Ok(mut slot) = hwnd_slot.lock() {
+                *slot = hwnd as isize;
+            }
+
+            SetTimer(hwnd, TOPMOST_TIMER_ID, 1500, None);
+
+            let mut msg: MSG = zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}

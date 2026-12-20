@@ -1,0 +1,1383 @@
+use crate::model::{
+    builtin_presets, format_hex_color, parse_hex_color, AppConfig, CrosshairShape, CrosshairStyle,
+    DotShape, HotkeyConfig, Preset, HOTKEY_CHOICES,
+};
+use crate::monitors::{enumerate_monitors, resolve_monitor, MonitorInfo};
+use crate::overlay::{OverlayEvent, OverlayHandle};
+use crate::renderer::{render_crosshair, CustomImageCache, RenderedCrosshair};
+use crate::storage;
+use eframe::egui::{
+    self, Align, Color32, ColorImage, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense,
+    Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
+};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Designer,
+    Presets,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewBg {
+    Dark,
+    MidGrid,
+    SkyBright,
+    Light,
+}
+
+impl PreviewBg {
+    fn label(self) -> &'static str {
+        match self {
+            PreviewBg::Dark => "Dark",
+            PreviewBg::MidGrid => "Grid",
+            PreviewBg::SkyBright => "Sky",
+            PreviewBg::Light => "Light",
+        }
+    }
+}
+
+const QUICK_COLORS: &[(&str, [u8; 4])] = &[
+    ("Cyan", [0, 255, 225, 255]),
+    ("Green", [50, 255, 70, 255]),
+    ("Yellow", [255, 230, 0, 255]),
+    ("Red", [255, 45, 55, 255]),
+    ("Pink", [255, 55, 195, 255]),
+    ("Orange", [255, 145, 20, 255]),
+    ("White", [255, 255, 255, 255]),
+    ("Sky", [70, 175, 255, 255]),
+];
+
+pub struct CrosshairApp {
+    config: AppConfig,
+    monitors: Vec<MonitorInfo>,
+    overlay: OverlayHandle,
+    image_cache: CustomImageCache,
+    rendered: RenderedCrosshair,
+    preview_texture: Option<TextureHandle>,
+    preview_dirty: bool,
+    active_tab: ActiveTab,
+    preview_bg: PreviewBg,
+    preview_zoom_2x: bool,
+    new_preset_name: String,
+    color_hex_input: String,
+    outline_hex_input: String,
+    draft_hotkey: HotkeyConfig,
+    status_message: Option<(String, Instant)>,
+    dirty_since: Option<Instant>,
+    force_quit: bool,
+}
+
+impl CrosshairApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        config: AppConfig,
+        monitors: Vec<MonitorInfo>,
+        overlay: OverlayHandle,
+        rendered: RenderedCrosshair,
+        image_cache: CustomImageCache,
+    ) -> Self {
+        apply_custom_theme(&cc.egui_ctx);
+        overlay.set_egui_ctx(cc.egui_ctx.clone());
+
+        let draft_hotkey = config.hotkey.clone();
+        let color_hex_input = format_hex_color(config.style.color, true);
+        let outline_hex_input = format_hex_color(config.style.outline_color, true);
+        Self {
+            config,
+            monitors,
+            overlay,
+            image_cache,
+            rendered,
+            preview_texture: None,
+            preview_dirty: true,
+            active_tab: ActiveTab::Designer,
+            preview_bg: PreviewBg::MidGrid,
+            preview_zoom_2x: true,
+            new_preset_name: String::new(),
+            color_hex_input,
+            outline_hex_input,
+            draft_hotkey,
+            status_message: None,
+            dirty_since: None,
+            force_quit: false,
+        }
+    }
+
+    fn sync_hex_inputs_from_style(&mut self) {
+        self.color_hex_input = format_hex_color(self.config.style.color, true);
+        self.outline_hex_input = format_hex_color(self.config.style.outline_color, true);
+    }
+
+    fn current_center(&self) -> (i32, i32) {
+        let base = resolve_monitor(&self.monitors, self.config.selected_monitor.as_deref())
+            .map(|m| m.center())
+            .unwrap_or((960, 540));
+        (base.0 + self.config.offset_x, base.1 + self.config.offset_y)
+    }
+
+    fn sync_overlay(&mut self, rerender_crosshair: bool) {
+        if rerender_crosshair {
+            self.rendered = render_crosshair(&self.config.style, &mut self.image_cache);
+            self.preview_dirty = true;
+        }
+        let center = self.current_center();
+        self.overlay.update_visuals(
+            self.config.overlay_enabled,
+            center,
+            &self.rendered,
+            self.config.keep_on_top_reinforce,
+        );
+        self.dirty_since = Some(Instant::now());
+    }
+
+    fn refresh_monitors(&mut self) {
+        self.monitors = enumerate_monitors();
+        self.sync_overlay(false);
+        self.set_status(format!("Detected {} monitor(s)", self.monitors.len()));
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_message = Some((msg.into(), Instant::now()));
+    }
+
+    fn ensure_preview_texture(&mut self, ctx: &egui::Context) {
+        if self.preview_dirty || self.preview_texture.is_none() {
+            let color_img = ColorImage::from_rgba_unmultiplied(
+                [self.rendered.width as usize, self.rendered.height as usize],
+                &self.rendered.rgba_straight,
+            );
+            let options = TextureOptions::NEAREST;
+            match &mut self.preview_texture {
+                Some(tex) => tex.set(color_img, options),
+                None => {
+                    self.preview_texture = Some(ctx.load_texture("crosshair_preview", color_img, options));
+                }
+            }
+            self.preview_dirty = false;
+        }
+    }
+
+    fn handle_overlay_events(&mut self, ctx: &egui::Context) {
+        for ev in self.overlay.drain_events() {
+            match ev {
+                OverlayEvent::VisibilityToggled(vis) => {
+                    self.config.overlay_enabled = vis;
+                    self.dirty_since = Some(Instant::now());
+                }
+                OverlayEvent::ShowSettingsWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                OverlayEvent::QuitRequested => {
+                    self.force_quit = true;
+                    let _ = storage::save_config(&self.config);
+                    self.overlay.shutdown();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn flush_autosave(&mut self) {
+        if let Some(since) = self.dirty_since {
+            if since.elapsed() >= Duration::from_millis(450) {
+                let _ = storage::save_config(&self.config);
+                self.dirty_since = None;
+            }
+        }
+    }
+
+    fn ui_top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(18, 21, 28))
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("CROSSHAIR OVERLAY")
+                            .strong()
+                            .size(16.0)
+                            .color(Color32::from_rgb(235, 242, 250)),
+                    );
+
+                    ui.add_space(10.0);
+
+                    let (pill_bg, pill_fg, pill_text) = if self.config.overlay_enabled {
+                        (
+                            Color32::from_rgb(16, 68, 56),
+                            Color32::from_rgb(65, 245, 195),
+                            "ACTIVE",
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(52, 42, 46),
+                            Color32::from_rgb(220, 140, 150),
+                            "HIDDEN",
+                        )
+                    };
+                    egui::Frame::new()
+                        .fill(pill_bg)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(pill_text).strong().size(11.0).color(pill_fg));
+                        });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Quit").color(Color32::from_rgb(255, 140, 140)),
+                                )
+                                .fill(Color32::from_rgb(45, 28, 32)),
+                            )
+                            .on_hover_text("Close overlay and exit completely")
+                            .clicked()
+                        {
+                            self.force_quit = true;
+                            let _ = storage::save_config(&self.config);
+                            self.overlay.shutdown();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+
+                        if ui
+                            .button("Hide to Tray")
+                            .on_hover_text("Keep crosshair visible while minimizing settings to system tray")
+                            .clicked()
+                        {
+                            let _ = storage::save_config(&self.config);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        }
+
+                        let toggle_label = if self.config.overlay_enabled {
+                            format!("Hide Overlay ({})", self.config.hotkey.display_string())
+                        } else {
+                            format!("Show Overlay ({})", self.config.hotkey.display_string())
+                        };
+                        let toggle_fill = if self.config.overlay_enabled {
+                            Color32::from_rgb(0, 155, 125)
+                        } else {
+                            Color32::from_rgb(55, 65, 82)
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(toggle_label).strong().color(Color32::WHITE))
+                                    .fill(toggle_fill),
+                            )
+                            .clicked()
+                        {
+                            self.config.overlay_enabled = !self.config.overlay_enabled;
+                            self.sync_overlay(false);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn ui_left_panel(&mut self, ctx: &egui::Context) {
+        self.ensure_preview_texture(ctx);
+
+        egui::SidePanel::left("left_preview_panel")
+            .resizable(false)
+            .exact_width(300.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(22, 26, 34))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                // Live Preview Header
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Live Preview").strong().size(14.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.checkbox(&mut self.preview_zoom_2x, "2x");
+                    });
+                });
+                ui.add_space(6.0);
+
+                // Preview Canvas
+                let box_size = Vec2::splat(272.0);
+                let (rect, _resp) = ui.allocate_exact_size(box_size, Sense::hover());
+                self.paint_preview_background(ui, rect);
+
+                if let Some(tex) = &self.preview_texture {
+                    let display_px = if self.preview_zoom_2x { 256.0 } else { 192.0 };
+                    let uv = if self.preview_zoom_2x {
+                        // Crop center 128x128 of 256x256 and stretch to 256x256 for true 2x zoom
+                        Rect::from_min_max(Pos2::new(0.25, 0.25), Pos2::new(0.75, 0.75))
+                    } else {
+                        Rect::from_min_max(Pos2::new(0.125, 0.125), Pos2::new(0.875, 0.875))
+                    };
+                    let img_rect = Rect::from_center_size(rect.center(), Vec2::splat(display_px));
+                    ui.painter()
+                        .image(tex.id(), img_rect, uv, Color32::WHITE);
+                }
+
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0_f32, Color32::from_rgb(52, 60, 74)),
+                    StrokeKind::Inside,
+                );
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("BG:").small().weak());
+                    for bg in [
+                        PreviewBg::Dark,
+                        PreviewBg::MidGrid,
+                        PreviewBg::SkyBright,
+                        PreviewBg::Light,
+                    ] {
+                        let selected = self.preview_bg == bg;
+                        if ui.selectable_label(selected, bg.label()).clicked() {
+                            self.preview_bg = bg;
+                        }
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // Monitor Selection Section
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Target Monitor").strong().size(14.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Refresh").clicked() {
+                            self.refresh_monitors();
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                // Visual clickable monitor map
+                self.ui_monitor_map(ui);
+                ui.add_space(6.0);
+
+                // Dropdown selector
+                let active_monitor =
+                    resolve_monitor(&self.monitors, self.config.selected_monitor.as_deref())
+                        .cloned();
+                let current_label = active_monitor
+                    .as_ref()
+                    .map(|m| m.display_label())
+                    .unwrap_or_else(|| "Primary Monitor".into());
+
+                let mut chosen_device: Option<String> = None;
+                egui::ComboBox::from_id_salt("monitor_combo")
+                    .width(272.0)
+                    .selected_text(current_label)
+                    .show_ui(ui, |ui| {
+                        for m in &self.monitors {
+                            let is_sel = active_monitor
+                                .as_ref()
+                                .map(|a| a.device_name == m.device_name)
+                                .unwrap_or(false);
+                            if ui.selectable_label(is_sel, m.display_label()).clicked() {
+                                chosen_device = Some(m.device_name.clone());
+                            }
+                        }
+                    });
+                if let Some(dev) = chosen_device {
+                    self.config.selected_monitor = Some(dev);
+                    self.sync_overlay(false);
+                }
+
+                ui.add_space(10.0);
+
+                // Position Offset Fine-Tuning
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Position Offset (px)").strong().size(13.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Center").clicked() {
+                            self.config.offset_x = 0;
+                            self.config.offset_y = 0;
+                            self.sync_overlay(false);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                let mut offset_changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("X:");
+                    offset_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.config.offset_x)
+                                .range(-2000..=2000)
+                                .speed(1.0),
+                        )
+                        .changed();
+                    ui.add_space(8.0);
+                    ui.label("Y:");
+                    offset_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.config.offset_y)
+                                .range(-2000..=2000)
+                                .speed(1.0),
+                        )
+                        .changed();
+                    ui.add_space(6.0);
+                    if ui.small_button("<").clicked() {
+                        self.config.offset_x -= 1;
+                        offset_changed = true;
+                    }
+                    if ui.small_button(">").clicked() {
+                        self.config.offset_x += 1;
+                        offset_changed = true;
+                    }
+                    if ui.small_button("^").clicked() {
+                        self.config.offset_y -= 1;
+                        offset_changed = true;
+                    }
+                    if ui.small_button("v").clicked() {
+                        self.config.offset_y += 1;
+                        offset_changed = true;
+                    }
+                });
+                if offset_changed {
+                    self.sync_overlay(false);
+                }
+
+                let (cx, cy) = self.current_center();
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Overlay center: ({cx}, {cy})"))
+                        .small()
+                        .weak(),
+                );
+            });
+    }
+
+    fn paint_preview_background(&self, ui: &egui::Ui, rect: Rect) {
+        let painter = ui.painter();
+        match self.preview_bg {
+            PreviewBg::Dark => {
+                painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(16, 18, 22));
+            }
+            PreviewBg::Light => {
+                painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(235, 238, 242));
+            }
+            PreviewBg::SkyBright => {
+                painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(120, 175, 225));
+                // Simulated horizon strip to test light + dark contrast simultaneously
+                let bottom = Rect::from_min_max(
+                    Pos2::new(rect.left(), rect.center().y + 18.0),
+                    rect.max,
+                );
+                painter.rect_filled(bottom, CornerRadius::ZERO, Color32::from_rgb(56, 62, 54));
+            }
+            PreviewBg::MidGrid => {
+                painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(34, 38, 46));
+                let step = 16.0;
+                let line_col = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
+                let mut x = rect.left() + step;
+                while x < rect.right() {
+                    painter.line_segment(
+                        [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                        Stroke::new(1.0_f32, line_col),
+                    );
+                    x += step;
+                }
+                let mut y = rect.top() + step;
+                while y < rect.bottom() {
+                    painter.line_segment(
+                        [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                        Stroke::new(1.0_f32, line_col),
+                    );
+                    y += step;
+                }
+            }
+        }
+    }
+
+    fn ui_monitor_map(&mut self, ui: &mut egui::Ui) {
+        let map_size = Vec2::new(272.0, 92.0);
+        let (outer, resp) = ui.allocate_exact_size(map_size, Sense::click());
+        let painter = ui.painter();
+        painter.rect_filled(outer, CornerRadius::same(8), Color32::from_rgb(15, 18, 24));
+        painter.rect_stroke(
+            outer,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, Color32::from_rgb(44, 52, 66)),
+            StrokeKind::Inside,
+        );
+
+        if self.monitors.is_empty() {
+            return;
+        }
+
+        let min_x = self.monitors.iter().map(|m| m.left).min().unwrap_or(0) as f32;
+        let min_y = self.monitors.iter().map(|m| m.top).min().unwrap_or(0) as f32;
+        let max_x = self
+            .monitors
+            .iter()
+            .map(|m| m.left + m.width)
+            .max()
+            .unwrap_or(1920) as f32;
+        let max_y = self
+            .monitors
+            .iter()
+            .map(|m| m.top + m.height)
+            .max()
+            .unwrap_or(1080) as f32;
+
+        let total_w = (max_x - min_x).max(1.0);
+        let total_h = (max_y - min_y).max(1.0);
+        let pad = 10.0;
+        let avail_w = (outer.width() - pad * 2.0).max(1.0);
+        let avail_h = (outer.height() - pad * 2.0).max(1.0);
+        let scale = (avail_w / total_w).min(avail_h / total_h);
+
+        let drawn_w = total_w * scale;
+        let drawn_h = total_h * scale;
+        let origin_x = outer.left() + (outer.width() - drawn_w) * 0.5;
+        let origin_y = outer.top() + (outer.height() - drawn_h) * 0.5;
+
+        let active_dev = resolve_monitor(&self.monitors, self.config.selected_monitor.as_deref())
+            .map(|m| m.device_name.clone());
+
+        let click_pos = if resp.clicked() {
+            resp.interact_pointer_pos()
+        } else {
+            None
+        };
+
+        let mut clicked_device = None;
+        for m in &self.monitors {
+            let x0 = origin_x + (m.left as f32 - min_x) * scale + 2.0;
+            let y0 = origin_y + (m.top as f32 - min_y) * scale + 2.0;
+            let x1 = origin_x + ((m.left + m.width) as f32 - min_x) * scale - 2.0;
+            let y1 = origin_y + ((m.top + m.height) as f32 - min_y) * scale - 2.0;
+            let mrect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1.max(x0 + 8.0), y1.max(y0 + 8.0)));
+
+            let is_active = active_dev.as_deref() == Some(m.device_name.as_str());
+            if let Some(pos) = click_pos {
+                if mrect.contains(pos) {
+                    clicked_device = Some(m.device_name.clone());
+                }
+            }
+
+            let fill = if is_active {
+                Color32::from_rgb(20, 88, 76)
+            } else {
+                Color32::from_rgb(36, 43, 56)
+            };
+            let stroke = if is_active {
+                Stroke::new(2.0_f32, Color32::from_rgb(0, 235, 190))
+            } else {
+                Stroke::new(1.0_f32, Color32::from_rgb(76, 88, 108))
+            };
+
+            painter.rect_filled(mrect, CornerRadius::same(4), fill);
+            painter.rect_stroke(mrect, CornerRadius::same(4), stroke, StrokeKind::Inside);
+
+            let label = format!("{}", m.index);
+            painter.text(
+                mrect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(14.0),
+                Color32::WHITE,
+            );
+        }
+
+        if let Some(dev) = clicked_device {
+            self.config.selected_monitor = Some(dev);
+            self.sync_overlay(false);
+        }
+    }
+
+    fn ui_central_panel(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(26, 30, 39))
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                // Tab bar
+                ui.horizontal(|ui| {
+                    for (tab, label) in [
+                        (ActiveTab::Designer, "Designer"),
+                        (ActiveTab::Presets, "Presets"),
+                        (ActiveTab::Settings, "Hotkey & Settings"),
+                    ] {
+                        let active = self.active_tab == tab;
+                        let btn = egui::Button::new(
+                            RichText::new(label).strong().size(13.5).color(if active {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(160, 170, 185)
+                            }),
+                        )
+                        .fill(if active {
+                            Color32::from_rgb(0, 145, 120)
+                        } else {
+                            Color32::from_rgb(36, 42, 54)
+                        });
+                        if ui.add(btn).clicked() {
+                            self.active_tab = tab;
+                        }
+                    }
+
+                    if let Some((msg, at)) = &self.status_message {
+                        if at.elapsed() < Duration::from_secs(4) {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(msg)
+                                        .small()
+                                        .color(Color32::from_rgb(110, 235, 200)),
+                                );
+                            });
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
+                    ActiveTab::Designer => self.ui_designer_tab(ui),
+                    ActiveTab::Presets => self.ui_presets_tab(ui),
+                    ActiveTab::Settings => self.ui_settings_tab(ui),
+                });
+            });
+    }
+
+    fn ui_designer_tab(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+
+        // Shape selector
+        section_header(ui, "Shape");
+        ui.horizontal_wrapped(|ui| {
+            for &shape in CrosshairShape::ALL {
+                let selected = self.config.style.shape == shape;
+                let btn = egui::Button::new(
+                    RichText::new(shape.label()).color(if selected {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(195, 205, 220)
+                    }),
+                )
+                .fill(if selected {
+                    Color32::from_rgb(0, 140, 115)
+                } else {
+                    Color32::from_rgb(38, 44, 56)
+                });
+                if ui.add(btn).clicked() {
+                    self.config.style.shape = shape;
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+
+        if self.config.style.shape == CrosshairShape::CustomImage {
+            section_header(ui, "Custom Image (PNG / WebP / JPG / ICO)");
+            ui.horizontal(|ui| {
+                if ui.button("Browse Image...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Images", &["png", "webp", "jpg", "jpeg", "bmp", "ico"])
+                        .pick_file()
+                    {
+                        self.config.style.custom_image_path = Some(path.to_string_lossy().into_owned());
+                        changed = true;
+                    }
+                }
+                if self.config.style.custom_image_path.is_some() && ui.button("Clear").clicked() {
+                    self.config.style.custom_image_path = None;
+                    changed = true;
+                }
+            });
+
+            if let Some(path) = &self.config.style.custom_image_path {
+                let display = std::path::Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                ui.label(RichText::new(format!("File: {display}")).small().weak());
+            } else {
+                ui.label(
+                    RichText::new("Pick any transparent PNG crosshair image from your PC.")
+                        .small()
+                        .weak(),
+                );
+            }
+
+            if let Some(err) = &self.image_cache.last_error {
+                ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 110, 110)));
+            }
+
+            ui.add_space(8.0);
+            egui::Grid::new("custom_img_grid")
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Size (px)");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.config.style.custom_image_size, 8.0..=240.0).step_by(1.0))
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("Opacity");
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.style.opacity, 0.05..=1.0)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("Rotation");
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.config.style.rotation_deg, 0.0..=360.0)
+                                    .suffix("°")
+                                    .step_by(1.0),
+                            )
+                            .changed();
+                        if ui.small_button("0°").clicked() {
+                            self.config.style.rotation_deg = 0.0;
+                            changed = true;
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Recolor / Tint");
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .checkbox(&mut self.config.style.custom_image_tint_enabled, "Apply tint")
+                            .changed();
+                        if self.config.style.custom_image_tint_enabled {
+                            let mut c = Color32::from_rgba_unmultiplied(
+                                self.config.style.color[0],
+                                self.config.style.color[1],
+                                self.config.style.color[2],
+                                255,
+                            );
+                            if ui.color_edit_button_srgba(&mut c).changed() {
+                                self.config.style.color = [c.r(), c.g(), c.b(), 255];
+                                self.color_hex_input =
+                                    format_hex_color(self.config.style.color, false);
+                                changed = true;
+                            }
+                            if hex_color_input(
+                                ui,
+                                &mut self.color_hex_input,
+                                &mut self.config.style.color,
+                                false,
+                            ) {
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                });
+
+            if changed {
+                self.sync_overlay(true);
+            }
+            return;
+        }
+
+        // Color & Opacity
+        section_header(ui, "Color & Opacity");
+        ui.horizontal_wrapped(|ui| {
+            let mut color32 = Color32::from_rgba_unmultiplied(
+                self.config.style.color[0],
+                self.config.style.color[1],
+                self.config.style.color[2],
+                self.config.style.color[3],
+            );
+            if ui.color_edit_button_srgba(&mut color32).changed() {
+                self.config.style.color = [color32.r(), color32.g(), color32.b(), color32.a()];
+                self.color_hex_input = format_hex_color(self.config.style.color, true);
+                changed = true;
+            }
+            if hex_color_input(
+                ui,
+                &mut self.color_hex_input,
+                &mut self.config.style.color,
+                true,
+            ) {
+                changed = true;
+            }
+            ui.add_space(4.0);
+            for (name, rgba) in QUICK_COLORS {
+                let sw = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], 255);
+                let is_cur = self.config.style.color[0..3] == rgba[0..3];
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                ui.painter().rect_filled(rect, CornerRadius::same(4), sw);
+                let border = if is_cur {
+                    Stroke::new(2.0_f32, Color32::WHITE)
+                } else {
+                    Stroke::new(1.0_f32, Color32::from_rgb(70, 78, 92))
+                };
+                ui.painter()
+                    .rect_stroke(rect, CornerRadius::same(4), border, StrokeKind::Inside);
+                if resp.on_hover_text(*name).clicked() {
+                    self.config.style.color = *rgba;
+                    self.color_hex_input = format_hex_color(*rgba, true);
+                    changed = true;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        egui::Grid::new("color_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Opacity");
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.config.style.opacity, 0.05..=1.0)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                    .changed();
+                ui.end_row();
+            });
+
+        ui.add_space(12.0);
+
+        // Geometry
+        let shape = self.config.style.shape;
+        let uses_length = matches!(
+            shape,
+            CrosshairShape::Cross
+                | CrosshairShape::TShape
+                | CrosshairShape::CrossCircle
+                | CrosshairShape::Diagonal
+                | CrosshairShape::Chevron
+                | CrosshairShape::Bracket
+        );
+        let uses_thickness = shape != CrosshairShape::Dot;
+        let uses_gap = matches!(
+            shape,
+            CrosshairShape::Cross
+                | CrosshairShape::TShape
+                | CrosshairShape::CrossCircle
+                | CrosshairShape::Diagonal
+                | CrosshairShape::Chevron
+        );
+        let uses_radius = matches!(
+            shape,
+            CrosshairShape::Circle | CrosshairShape::CrossCircle | CrosshairShape::Bracket
+        );
+
+        section_header(ui, "Dimensions & Geometry");
+        egui::Grid::new("geometry_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                if uses_length {
+                    let lbl = if shape == CrosshairShape::Bracket {
+                        "Bracket Height"
+                    } else {
+                        "Line Length"
+                    };
+                    ui.label(lbl);
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.style.length, 2.0..=60.0)
+                                .suffix(" px")
+                                .step_by(0.5),
+                        )
+                        .changed();
+                    ui.end_row();
+                }
+
+                if uses_thickness {
+                    ui.label("Thickness");
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.style.thickness, 1.0..=16.0)
+                                .suffix(" px")
+                                .step_by(0.5),
+                        )
+                        .changed();
+                    ui.end_row();
+                }
+
+                if uses_gap {
+                    ui.label("Center Gap");
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.style.gap, 0.0..=40.0)
+                                .suffix(" px")
+                                .step_by(0.5),
+                        )
+                        .changed();
+                    ui.end_row();
+                }
+
+                if uses_radius {
+                    let lbl = if shape == CrosshairShape::Bracket {
+                        "Bracket Spread"
+                    } else {
+                        "Circle Radius"
+                    };
+                    ui.label(lbl);
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.style.circle_radius, 4.0..=80.0)
+                                .suffix(" px")
+                                .step_by(0.5),
+                        )
+                        .changed();
+                    ui.end_row();
+                }
+
+                ui.label("Rotation");
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.style.rotation_deg, 0.0..=360.0)
+                                .suffix("°")
+                                .step_by(1.0),
+                        )
+                        .changed();
+                    if ui.small_button("0°").clicked() {
+                        self.config.style.rotation_deg = 0.0;
+                        changed = true;
+                    }
+                });
+                ui.end_row();
+
+                if uses_thickness && shape != CrosshairShape::Circle {
+                    ui.label("Line Caps");
+                    changed |= ui
+                        .checkbox(&mut self.config.style.rounded_caps, "Rounded ends")
+                        .changed();
+                    ui.end_row();
+                }
+            });
+
+        ui.add_space(12.0);
+
+        // Center Dot
+        section_header(ui, "Center Dot");
+        egui::Grid::new("dot_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                if shape != CrosshairShape::Dot {
+                    ui.label("Show Center Dot");
+                    changed |= ui
+                        .checkbox(&mut self.config.style.center_dot, "Enabled")
+                        .changed();
+                    ui.end_row();
+                }
+
+                if shape == CrosshairShape::Dot || self.config.style.center_dot {
+                    ui.label("Dot Size");
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.style.center_dot_size, 1.5..=24.0)
+                                .suffix(" px")
+                                .step_by(0.5),
+                        )
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("Dot Shape");
+                    ui.horizontal(|ui| {
+                        for ds in [DotShape::Circle, DotShape::Square] {
+                            if ui
+                                .selectable_label(self.config.style.center_dot_shape == ds, ds.label())
+                                .clicked()
+                            {
+                                self.config.style.center_dot_shape = ds;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+
+        ui.add_space(12.0);
+
+        // Outline
+        section_header(ui, "Outline");
+        egui::Grid::new("outline_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Outline");
+                changed |= ui
+                    .checkbox(&mut self.config.style.outline_enabled, "Enabled")
+                    .changed();
+                ui.end_row();
+
+                if self.config.style.outline_enabled {
+                    ui.label("Outline Width");
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.style.outline_thickness, 0.5..=6.0)
+                                .suffix(" px")
+                                .step_by(0.25),
+                        )
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("Outline Color");
+                    ui.horizontal(|ui| {
+                        let mut oc = Color32::from_rgba_unmultiplied(
+                            self.config.style.outline_color[0],
+                            self.config.style.outline_color[1],
+                            self.config.style.outline_color[2],
+                            self.config.style.outline_color[3],
+                        );
+                        if ui.color_edit_button_srgba(&mut oc).changed() {
+                            self.config.style.outline_color = [oc.r(), oc.g(), oc.b(), oc.a()];
+                            self.outline_hex_input =
+                                format_hex_color(self.config.style.outline_color, true);
+                            changed = true;
+                        }
+                        if hex_color_input(
+                            ui,
+                            &mut self.outline_hex_input,
+                            &mut self.config.style.outline_color,
+                            true,
+                        ) {
+                            changed = true;
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+
+        ui.add_space(12.0);
+        if ui.button("Reset Style to Default").clicked() {
+            self.config.style = CrosshairStyle::default();
+            self.sync_hex_inputs_from_style();
+            changed = true;
+        }
+
+        if changed {
+            self.sync_overlay(true);
+        }
+    }
+
+    fn ui_presets_tab(&mut self, ui: &mut egui::Ui) {
+        section_header(ui, "Save Current Crosshair as Preset");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_preset_name)
+                    .hint_text("e.g. Valorant Main, Sniper Dot...")
+                    .desired_width(240.0),
+            );
+            let can_save = !self.new_preset_name.trim().is_empty();
+            if ui
+                .add_enabled(can_save, egui::Button::new("Save Preset"))
+                .clicked()
+            {
+                let name = self.new_preset_name.trim().to_string();
+                let preset = Preset {
+                    name: name.clone(),
+                    style: self.config.style.clone(),
+                    builtin: false,
+                };
+                if let Some(existing) = self
+                    .config
+                    .custom_presets
+                    .iter_mut()
+                    .find(|p| p.name.eq_ignore_ascii_case(&name))
+                {
+                    *existing = preset;
+                    self.set_status(format!("Updated preset \"{name}\""));
+                } else {
+                    self.config.custom_presets.push(preset);
+                    self.set_status(format!("Saved preset \"{name}\""));
+                }
+                self.new_preset_name.clear();
+                let _ = storage::save_config(&self.config);
+            }
+        });
+
+        ui.add_space(14.0);
+        section_header(ui, "My Saved Presets");
+        if self.config.custom_presets.is_empty() {
+            ui.label(
+                RichText::new("No custom presets yet. Customize your crosshair and save it above.")
+                    .weak(),
+            );
+        } else {
+            let mut apply_style: Option<(String, CrosshairStyle)> = None;
+            let mut delete_idx: Option<usize> = None;
+
+            for (idx, preset) in self.config.custom_presets.iter().enumerate() {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(33, 38, 49))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let sw = Color32::from_rgba_unmultiplied(
+                                preset.style.color[0],
+                                preset.style.color[1],
+                                preset.style.color[2],
+                                255,
+                            );
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            ui.painter().rect_filled(r, CornerRadius::same(3), sw);
+                            ui.label(RichText::new(&preset.name).strong());
+                            ui.label(RichText::new(preset.style.shape.label()).small().weak());
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Delete").clicked() {
+                                    delete_idx = Some(idx);
+                                }
+                                if ui.small_button("Apply").clicked() {
+                                    apply_style = Some((preset.name.clone(), preset.style.clone()));
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+
+            if let Some((name, style)) = apply_style {
+                self.config.style = style;
+                self.sync_hex_inputs_from_style();
+                self.sync_overlay(true);
+                self.set_status(format!("Loaded preset \"{name}\""));
+            }
+            if let Some(idx) = delete_idx {
+                let removed = self.config.custom_presets.remove(idx);
+                let _ = storage::save_config(&self.config);
+                self.set_status(format!("Deleted preset \"{}\"", removed.name));
+            }
+        }
+
+        ui.add_space(14.0);
+        section_header(ui, "Built-in Starter Presets");
+        let builtins = builtin_presets();
+        for preset in builtins {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(33, 38, 49))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let sw = Color32::from_rgba_unmultiplied(
+                            preset.style.color[0],
+                            preset.style.color[1],
+                            preset.style.color[2],
+                            255,
+                        );
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        ui.painter().rect_filled(r, CornerRadius::same(3), sw);
+                        ui.label(RichText::new(&preset.name).strong());
+                        ui.label(RichText::new(preset.style.shape.label()).small().weak());
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Apply").clicked() {
+                                self.config.style = preset.style.clone();
+                                self.sync_hex_inputs_from_style();
+                                self.sync_overlay(true);
+                                self.set_status(format!("Loaded preset \"{}\"", preset.name));
+                            }
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+        }
+    }
+
+    fn ui_settings_tab(&mut self, ui: &mut egui::Ui) {
+        section_header(ui, "Global Toggle Hotkey");
+        ui.label(
+            RichText::new("Press this shortcut from anywhere (even inside games) to show or hide the crosshair.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.draft_hotkey.ctrl, "Ctrl");
+            ui.checkbox(&mut self.draft_hotkey.alt, "Alt");
+            ui.checkbox(&mut self.draft_hotkey.shift, "Shift");
+
+            let current_key_label = HOTKEY_CHOICES
+                .iter()
+                .find(|(vk, _)| *vk == self.draft_hotkey.vk_code)
+                .map(|(_, l)| *l)
+                .unwrap_or("X");
+
+            egui::ComboBox::from_id_salt("hotkey_vk_combo")
+                .selected_text(current_key_label)
+                .width(90.0)
+                .show_ui(ui, |ui| {
+                    for &(vk, label) in HOTKEY_CHOICES {
+                        ui.selectable_value(&mut self.draft_hotkey.vk_code, vk, label);
+                    }
+                });
+
+            if ui.button("Apply Hotkey").clicked() {
+                self.config.hotkey = self.draft_hotkey.clone();
+                self.overlay.update_hotkey(self.config.hotkey.clone());
+                let _ = storage::save_config(&self.config);
+                self.set_status(format!(
+                    "Updated hotkey to {}",
+                    self.config.hotkey.display_string()
+                ));
+            }
+        });
+
+        ui.add_space(6.0);
+        if let Some(err) = self.overlay.hotkey_error() {
+            ui.label(RichText::new(err).color(Color32::from_rgb(255, 110, 110)));
+        } else {
+            ui.label(
+                RichText::new(format!(
+                    "Active global shortcut: {}",
+                    self.config.hotkey.display_string()
+                ))
+                .color(Color32::from_rgb(95, 235, 195)),
+            );
+        }
+
+        ui.add_space(16.0);
+        section_header(ui, "Window & Overlay Behavior");
+        let mut settings_changed = false;
+        settings_changed |= ui
+            .checkbox(
+                &mut self.config.minimize_to_tray_on_close,
+                "Minimize to system tray when closing this window (keeps crosshair active)",
+            )
+            .changed();
+        settings_changed |= ui
+            .checkbox(
+                &mut self.config.keep_on_top_reinforce,
+                "Keep reinforcing always-on-top over borderless games",
+            )
+            .changed();
+        if settings_changed {
+            self.sync_overlay(false);
+        }
+
+        ui.add_space(16.0);
+        section_header(ui, "Game Compatibility Note");
+        egui::Frame::new()
+            .fill(Color32::from_rgb(32, 37, 48))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.label(
+                    "This overlay runs as a pure, click-through Windows topmost window without injecting into game processes (anti-cheat friendly). For best results, set your game to Borderless Windowed (or Windowed Fullscreen) mode.",
+                );
+            });
+
+        if let Some(path) = storage::config_path() {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(format!("Config file: {}", path.display()))
+                    .small()
+                    .weak(),
+            );
+        }
+    }
+}
+
+impl eframe::App for CrosshairApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_overlay_events(ctx);
+
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.force_quit && self.config.minimize_to_tray_on_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                let _ = storage::save_config(&self.config);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                let _ = storage::save_config(&self.config);
+                self.overlay.shutdown();
+            }
+        }
+
+        self.flush_autosave();
+        self.ui_top_bar(ctx);
+        self.ui_left_panel(ctx);
+        self.ui_central_panel(ctx);
+
+        // Keep periodic gentle check while autosave debounce is pending
+        if self.dirty_since.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = storage::save_config(&self.config);
+        self.overlay.shutdown();
+    }
+}
+
+fn hex_color_input(
+    ui: &mut egui::Ui,
+    text_buf: &mut String,
+    rgba: &mut [u8; 4],
+    include_alpha_if_not_opaque: bool,
+) -> bool {
+    let show_invalid = parse_hex_color(text_buf, rgba[3]).is_none() && !text_buf.trim().is_empty();
+    let mut edit = egui::TextEdit::singleline(text_buf)
+        .hint_text("#00FFFF")
+        .desired_width(84.0)
+        .font(egui::TextStyle::Monospace);
+
+    if show_invalid {
+        edit = edit.text_color(Color32::from_rgb(255, 115, 115));
+    }
+
+    let resp = ui
+        .add(edit)
+        .on_hover_text("Hex color code: #RRGGBB, #RGB, or #RRGGBBAA (e.g. #00FFFF)");
+
+    let mut changed = false;
+    if resp.changed() {
+        if let Some(parsed) = parse_hex_color(text_buf, rgba[3]) {
+            if *rgba != parsed {
+                *rgba = parsed;
+                changed = true;
+            }
+        }
+    }
+    if resp.lost_focus() {
+        *text_buf = format_hex_color(*rgba, include_alpha_if_not_opaque);
+    }
+    changed
+}
+
+fn section_header(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .strong()
+            .size(13.5)
+            .color(Color32::from_rgb(130, 225, 200)),
+    );
+    ui.add_space(5.0);
+}
+
+fn apply_custom_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = Color32::from_rgb(24, 28, 36);
+    visuals.panel_fill = Color32::from_rgb(24, 28, 36);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 44, 56);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 56, 72);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(0, 150, 125);
+    visuals.selection.bg_fill = Color32::from_rgb(0, 145, 120);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    ctx.set_visuals(visuals);
+}
