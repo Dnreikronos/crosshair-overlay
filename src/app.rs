@@ -1,6 +1,6 @@
 use crate::model::{
     builtin_presets, format_hex_color, parse_hex_color, AppConfig, CrosshairShape, CrosshairStyle,
-    DotShape, HotkeyConfig, Preset, HOTKEY_CHOICES,
+    DotShape, HotkeyConfig, HOTKEY_CHOICES,
 };
 use crate::monitors::{enumerate_monitors, resolve_monitor, MonitorInfo};
 use crate::overlay::{OverlayEvent, OverlayHandle};
@@ -72,7 +72,7 @@ pub struct CrosshairApp {
 impl CrosshairApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        config: AppConfig,
+        mut config: AppConfig,
         monitors: Vec<MonitorInfo>,
         overlay: OverlayHandle,
         rendered: RenderedCrosshair,
@@ -80,6 +80,7 @@ impl CrosshairApp {
     ) -> Self {
         apply_custom_theme(&cc.egui_ctx);
         overlay.set_egui_ctx(cc.egui_ctx.clone());
+        config.infer_active_preset_if_unset();
 
         let draft_hotkey = config.hotkey.clone();
         let color_hex_input = format_hex_color(config.style.color, true);
@@ -653,8 +654,136 @@ impl CrosshairApp {
             });
     }
 
+    fn ui_active_preset_bar(&mut self, ui: &mut egui::Ui) {
+        let active_idx = self.config.active_preset_index();
+        let modified = self.config.active_preset_is_modified();
+
+        let frame_stroke = if modified {
+            Stroke::new(1.0_f32, Color32::from_rgb(0, 155, 125))
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 70))
+        };
+
+        egui::Frame::new()
+            .fill(Color32::from_rgb(31, 36, 47))
+            .stroke(frame_stroke)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(idx) = active_idx {
+                        let preset_name = self.config.custom_presets[idx].name.clone();
+                        ui.label(RichText::new("Preset:").small().weak());
+                        ui.label(RichText::new(&preset_name).strong());
+
+                        if modified {
+                            ui.label(
+                                RichText::new("Unsaved changes")
+                                    .small()
+                                    .color(Color32::from_rgb(245, 195, 85)),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Saved")
+                                    .small()
+                                    .color(Color32::from_rgb(100, 210, 180)),
+                            );
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let save_btn = if modified {
+                                egui::Button::new(
+                                    RichText::new("Save Changes")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(0, 145, 120))
+                            } else {
+                                egui::Button::new("Save Changes")
+                            };
+                            let hover = if modified {
+                                format!("Save current changes to \"{preset_name}\"")
+                            } else {
+                                "No unsaved changes for this preset".into()
+                            };
+                            if ui
+                                .add_enabled(modified, save_btn)
+                                .on_hover_text(hover)
+                                .clicked()
+                            {
+                                if let Some(name) = self.config.save_current_to_preset(idx) {
+                                    let _ = storage::save_config(&self.config);
+                                    self.set_status(format!("Saved changes to \"{name}\""));
+                                }
+                            }
+
+                            if modified
+                                && ui
+                                    .small_button("Revert")
+                                    .on_hover_text(format!(
+                                        "Discard changes and reload \"{preset_name}\""
+                                    ))
+                                    .clicked()
+                            {
+                                if let Some(name) = self.config.apply_custom_preset(idx) {
+                                    self.sync_hex_inputs_from_style();
+                                    self.sync_overlay(true);
+                                    self.set_status(format!("Reverted to \"{name}\""));
+                                }
+                            }
+                        });
+                    } else if !self.config.custom_presets.is_empty() {
+                        ui.label(RichText::new("Preset:").small().weak());
+                        ui.label(RichText::new("Unsaved / Custom").weak());
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let mut save_to_idx: Option<usize> = None;
+                            let mut open_presets_tab = false;
+                            ui.menu_button("Save to Preset...", |ui| {
+                                for (idx, preset) in self.config.custom_presets.iter().enumerate() {
+                                    if ui
+                                        .button(format!("Overwrite \"{}\"", preset.name))
+                                        .clicked()
+                                    {
+                                        save_to_idx = Some(idx);
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("Save as New Preset...").clicked() {
+                                    open_presets_tab = true;
+                                    ui.close_menu();
+                                }
+                            });
+                            if let Some(idx) = save_to_idx {
+                                if let Some(name) = self.config.save_current_to_preset(idx) {
+                                    let _ = storage::save_config(&self.config);
+                                    self.set_status(format!("Saved changes to \"{name}\""));
+                                }
+                            }
+                            if open_presets_tab {
+                                self.active_tab = ActiveTab::Presets;
+                            }
+                        });
+                    } else {
+                        ui.label(RichText::new("Preset:").small().weak());
+                        ui.label(RichText::new("None saved yet").weak());
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Save as Preset...").clicked() {
+                                self.active_tab = ActiveTab::Presets;
+                            }
+                        });
+                    }
+                });
+            });
+    }
+
     fn ui_designer_tab(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
+
+        self.ui_active_preset_bar(ui);
+        ui.add_space(10.0);
 
         // Shape selector
         section_header(ui, "Shape");
@@ -1073,36 +1202,30 @@ impl CrosshairApp {
     fn ui_presets_tab(&mut self, ui: &mut egui::Ui) {
         section_header(ui, "Save Current Crosshair as Preset");
         ui.horizontal(|ui| {
-            ui.add(
+            let text_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.new_preset_name)
                     .hint_text("e.g. Valorant Main, Sniper Dot...")
                     .desired_width(240.0),
             );
             let can_save = !self.new_preset_name.trim().is_empty();
-            if ui
-                .add_enabled(can_save, egui::Button::new("Save Preset"))
-                .clicked()
+            let submitted = text_resp.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && can_save;
+            if submitted
+                || ui
+                    .add_enabled(can_save, egui::Button::new("Save Preset"))
+                    .clicked()
             {
-                let name = self.new_preset_name.trim().to_string();
-                let preset = Preset {
-                    name: name.clone(),
-                    style: self.config.style.clone(),
-                    builtin: false,
-                };
-                if let Some(existing) = self
-                    .config
-                    .custom_presets
-                    .iter_mut()
-                    .find(|p| p.name.eq_ignore_ascii_case(&name))
-                {
-                    *existing = preset;
-                    self.set_status(format!("Updated preset \"{name}\""));
-                } else {
-                    self.config.custom_presets.push(preset);
-                    self.set_status(format!("Saved preset \"{name}\""));
+                let raw_name = self.new_preset_name.clone();
+                if let Some((name, updated)) = self.config.save_or_create_preset(&raw_name) {
+                    self.new_preset_name.clear();
+                    let _ = storage::save_config(&self.config);
+                    if updated {
+                        self.set_status(format!("Updated preset \"{name}\""));
+                    } else {
+                        self.set_status(format!("Saved preset \"{name}\""));
+                    }
                 }
-                self.new_preset_name.clear();
-                let _ = storage::save_config(&self.config);
             }
         });
 
@@ -1114,12 +1237,22 @@ impl CrosshairApp {
                     .weak(),
             );
         } else {
-            let mut apply_style: Option<(String, CrosshairStyle)> = None;
+            let active_idx = self.config.active_preset_index();
+            let mut apply_idx: Option<usize> = None;
+            let mut overwrite_idx: Option<usize> = None;
             let mut delete_idx: Option<usize> = None;
 
             for (idx, preset) in self.config.custom_presets.iter().enumerate() {
+                let is_active = active_idx == Some(idx);
+                let differs = preset.style != self.config.style;
+                let stroke = if is_active {
+                    Stroke::new(1.2_f32, Color32::from_rgb(0, 165, 135))
+                } else {
+                    Stroke::NONE
+                };
                 egui::Frame::new()
                     .fill(Color32::from_rgb(33, 38, 49))
+                    .stroke(stroke)
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
@@ -1135,12 +1268,47 @@ impl CrosshairApp {
                             ui.label(RichText::new(&preset.name).strong());
                             ui.label(RichText::new(preset.style.shape.label()).small().weak());
 
+                            if is_active {
+                                let (badge_text, badge_color) = if differs {
+                                    ("Active · Modified", Color32::from_rgb(245, 195, 85))
+                                } else {
+                                    ("Active", Color32::from_rgb(100, 210, 180))
+                                };
+                                ui.label(RichText::new(badge_text).small().color(badge_color));
+                            }
+
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("Delete").clicked() {
                                     delete_idx = Some(idx);
                                 }
+                                let save_btn = if is_active && differs {
+                                    egui::Button::new(
+                                        RichText::new("Save Changes")
+                                            .small()
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(0, 145, 120))
+                                } else {
+                                    egui::Button::new(RichText::new("Save Changes").small())
+                                };
+                                let save_hover = if differs {
+                                    format!(
+                                        "Overwrite \"{}\" with your current crosshair",
+                                        preset.name
+                                    )
+                                } else {
+                                    "Already matches your current crosshair".into()
+                                };
+                                if ui
+                                    .add_enabled(differs, save_btn)
+                                    .on_hover_text(save_hover)
+                                    .clicked()
+                                {
+                                    overwrite_idx = Some(idx);
+                                }
                                 if ui.small_button("Apply").clicked() {
-                                    apply_style = Some((preset.name.clone(), preset.style.clone()));
+                                    apply_idx = Some(idx);
                                 }
                             });
                         });
@@ -1148,16 +1316,24 @@ impl CrosshairApp {
                 ui.add_space(4.0);
             }
 
-            if let Some((name, style)) = apply_style {
-                self.config.style = style;
-                self.sync_hex_inputs_from_style();
-                self.sync_overlay(true);
-                self.set_status(format!("Loaded preset \"{name}\""));
+            if let Some(idx) = apply_idx {
+                if let Some(name) = self.config.apply_custom_preset(idx) {
+                    self.sync_hex_inputs_from_style();
+                    self.sync_overlay(true);
+                    self.set_status(format!("Loaded preset \"{name}\""));
+                }
+            }
+            if let Some(idx) = overwrite_idx {
+                if let Some(name) = self.config.save_current_to_preset(idx) {
+                    let _ = storage::save_config(&self.config);
+                    self.set_status(format!("Saved changes to \"{name}\""));
+                }
             }
             if let Some(idx) = delete_idx {
-                let removed = self.config.custom_presets.remove(idx);
-                let _ = storage::save_config(&self.config);
-                self.set_status(format!("Deleted preset \"{}\"", removed.name));
+                if let Some(name) = self.config.delete_custom_preset(idx) {
+                    let _ = storage::save_config(&self.config);
+                    self.set_status(format!("Deleted preset \"{name}\""));
+                }
             }
         }
 
@@ -1185,6 +1361,7 @@ impl CrosshairApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.small_button("Apply").clicked() {
                                 self.config.style = preset.style.clone();
+                                self.config.active_preset = None;
                                 self.sync_hex_inputs_from_style();
                                 self.sync_overlay(true);
                                 self.set_status(format!("Loaded preset \"{}\"", preset.name));
