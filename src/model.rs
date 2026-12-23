@@ -440,6 +440,51 @@ pub fn builtin_presets() -> Vec<Preset> {
                 ..CrosshairStyle::default()
             },
         },
+        Preset {
+            name: "gen".into(),
+            builtin: true,
+            style: CrosshairStyle {
+                shape: CrosshairShape::Dot,
+                color: [0, 255, 255, 255],
+                outline_enabled: true,
+                outline_thickness: 1.5,
+                outline_color: [0, 0, 0, 220],
+                center_dot: false,
+                center_dot_size: 10.5,
+                center_dot_shape: DotShape::Circle,
+                ..CrosshairStyle::default()
+            },
+        },
+        Preset {
+            name: "gen size 7".into(),
+            builtin: true,
+            style: CrosshairStyle {
+                shape: CrosshairShape::Dot,
+                color: [0, 255, 255, 255],
+                outline_enabled: true,
+                outline_thickness: 1.5,
+                outline_color: [0, 0, 0, 220],
+                center_dot: false,
+                center_dot_size: 7.0,
+                center_dot_shape: DotShape::Circle,
+                ..CrosshairStyle::default()
+            },
+        },
+        Preset {
+            name: "SQUARE".into(),
+            builtin: true,
+            style: CrosshairStyle {
+                shape: CrosshairShape::Dot,
+                color: [255, 0, 255, 255],
+                outline_enabled: true,
+                outline_thickness: 1.0,
+                outline_color: [0, 0, 0, 220],
+                center_dot: false,
+                center_dot_size: 4.0,
+                center_dot_shape: DotShape::Square,
+                ..CrosshairStyle::default()
+            },
+        },
     ]
 }
 

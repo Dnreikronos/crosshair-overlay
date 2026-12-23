@@ -13,7 +13,7 @@ You can edit the crosshair in the settings window and watch it update live:
 - Pick colors from the color picker, quick swatches, or hex codes like `#00FFFF` (supports `#RGB`, `#RRGGBB`, and `#RRGGBBAA`) for the crosshair, custom image tint, and outline.
 - Check contrast in the live preview over dark, grid, sky, and light backgrounds, with a 2x zoom toggle.
 - Choose which connected monitor shows the crosshair from the visual monitor layout or dropdown, then nudge it with X and Y pixel offsets if a game reticle sits slightly off-center.
-- Save custom presets alongside the 7 built-in starter presets. Settings and presets are saved automatically to `%APPDATA%\crosshair-overlay\CrosshairOverlay\config\config.json`.
+- Save custom presets alongside the 10 built-in starter presets. Settings and presets are saved automatically to `%APPDATA%\crosshair-overlay\CrosshairOverlay\config\config.json`.
 - Toggle the overlay on or off from anywhere with a global hotkey (`Ctrl+Alt+X` by default, configurable under Hotkey & Settings).
 - Close the settings window to minimize it to the system tray while the crosshair stays active. Click the tray icon to bring settings back, or right-click it to toggle the crosshair or quit.
 
