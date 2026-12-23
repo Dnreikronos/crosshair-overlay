@@ -15,6 +15,12 @@ use renderer::{render_app_icon, render_crosshair, CustomImageCache};
 use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
+    // Prevent duplicate background/tray instances from stacking two overlays on screen.
+    // If an instance is already running, this brings its settings window to the front and exits.
+    let Some(_single_instance) = overlay::acquire_single_instance() else {
+        return Ok(());
+    };
+
     // Must be called before enumerating monitors or creating any windows
     // so multi-monitor coordinates match 1:1 on high-DPI displays.
     enable_per_monitor_dpi_awareness();

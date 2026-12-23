@@ -161,19 +161,52 @@ impl OverlayHandle {
     }
 }
 
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Ensures only one overlay instance can run at a time.
+/// If another instance is already running, focuses its settings window and returns `None`.
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    #[cfg(windows)]
+    {
+        win32_impl::acquire_single_instance_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        Some(SingleInstanceGuard {})
+    }
+}
+
 #[cfg(windows)]
 mod win32_impl {
     use super::*;
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, SIZE,
+        WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
         ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
     };
@@ -182,22 +215,26 @@ mod win32_impl {
         NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-        GetMessageW, GetWindowLongPtrW, KillTimer, PostQuitMessage, RegisterClassExW,
-        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, GWLP_USERDATA, HICON, HWND_TOPMOST,
-        ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_COMMAND,
-        WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer,
+        PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+        UpdateLayeredWindow, ASFW_ANY, GWLP_USERDATA, HICON, HWND_TOPMOST, ICONINFO, MF_CHECKED,
+        MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     pub const WM_APP_UPDATE: u32 = WM_APP + 1;
     pub const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
     const WM_APP_TRAY: u32 = WM_APP + 3;
+    const WM_APP_SHOW_SETTINGS: u32 = WM_APP + 4;
+
+    const SINGLE_INSTANCE_MUTEX: &str = "Local\\CrosshairOverlay_SingleInstance_Mutex";
+    const OVERLAY_CLASS_NAME: &str = "CrosshairOverlayLayeredWnd";
 
     const HOTKEY_ID: i32 = 1;
     const TOPMOST_TIMER_ID: usize = 1;
@@ -208,6 +245,47 @@ mod win32_impl {
     const MENU_EXIT: usize = 2003;
 
     pub const SETTINGS_WINDOW_TITLE: &str = "Crosshair Overlay";
+
+    pub(super) fn acquire_named_mutex(name: &str) -> Option<SingleInstanceGuard> {
+        unsafe {
+            let mutex_w = to_wide_null(name);
+            let handle = CreateMutexW(null(), 0, mutex_w.as_ptr());
+            if handle.is_null() {
+                // If mutex creation unexpectedly fails, allow launch rather than blocking the app.
+                return Some(SingleInstanceGuard { handle });
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(SingleInstanceGuard { handle })
+        }
+    }
+
+    pub fn acquire_single_instance_win32() -> Option<SingleInstanceGuard> {
+        if let Some(guard) = acquire_named_mutex(SINGLE_INSTANCE_MUTEX) {
+            return Some(guard);
+        }
+
+        // Another instance is already running: ask it to reveal its settings window.
+        unsafe {
+            AllowSetForegroundWindow(ASFW_ANY);
+            let class_w = to_wide_null(OVERLAY_CLASS_NAME);
+            let existing_overlay = FindWindowW(class_w.as_ptr(), null());
+            if !existing_overlay.is_null() {
+                PostMessageW(existing_overlay, WM_APP_SHOW_SETTINGS, 0, 0);
+            } else {
+                let title_w = to_wide_null(SETTINGS_WINDOW_TITLE);
+                let ui_hwnd = FindWindowW(null(), title_w.as_ptr());
+                if !ui_hwnd.is_null() {
+                    ShowWindow(ui_hwnd, SW_SHOW);
+                    ShowWindow(ui_hwnd, SW_RESTORE);
+                    SetForegroundWindow(ui_hwnd);
+                }
+            }
+        }
+        None
+    }
 
     struct WindowContext {
         shared: Arc<Mutex<OverlayShared>>,
@@ -545,6 +623,13 @@ mod win32_impl {
                 DestroyWindow(hwnd);
                 0
             }
+            WM_APP_SHOW_SETTINGS => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    wake_settings_window(&ctx.shared, OverlayEvent::ShowSettingsWindow);
+                }
+                0
+            }
             WM_HOTKEY => {
                 if wparam == HOTKEY_ID as usize && !ptr.is_null() {
                     let ctx = &mut *ptr;
@@ -629,7 +714,7 @@ mod win32_impl {
     pub fn run_overlay_thread(shared: Arc<Mutex<OverlayShared>>, hwnd_slot: Arc<Mutex<isize>>) {
         unsafe {
             let hinstance = GetModuleHandleW(null());
-            let class_name = to_wide_null("CrosshairOverlayLayeredWnd");
+            let class_name = to_wide_null(OVERLAY_CLASS_NAME);
 
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -702,5 +787,28 @@ mod win32_impl {
                 DispatchMessageW(&msg);
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win32_impl::acquire_named_mutex;
+
+    #[test]
+    fn named_mutex_blocks_second_instance_until_dropped() {
+        let name = format!(
+            "Local\\CrosshairOverlay_Test_Mutex_{}",
+            std::process::id()
+        );
+        let first = acquire_named_mutex(&name);
+        assert!(first.is_some(), "first acquisition should succeed");
+
+        let second = acquire_named_mutex(&name);
+        assert!(second.is_none(), "second acquisition should be blocked");
+
+        drop(first);
+
+        let third = acquire_named_mutex(&name);
+        assert!(third.is_some(), "acquisition should succeed after drop");
     }
 }
