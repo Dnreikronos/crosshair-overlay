@@ -889,14 +889,13 @@ impl CrosshairApp {
                             .checkbox(&mut self.config.style.custom_image_tint_enabled, "Apply tint")
                             .changed();
                         if self.config.style.custom_image_tint_enabled {
-                            let mut c = Color32::from_rgba_unmultiplied(
+                            let mut rgb = [
                                 self.config.style.color[0],
                                 self.config.style.color[1],
                                 self.config.style.color[2],
-                                255,
-                            );
-                            if ui.color_edit_button_srgba(&mut c).changed() {
-                                self.config.style.color = [c.r(), c.g(), c.b(), 255];
+                            ];
+                            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                self.config.style.color = [rgb[0], rgb[1], rgb[2], 255];
                                 self.color_hex_input =
                                     format_hex_color(self.config.style.color, false);
                                 changed = true;
@@ -923,14 +922,10 @@ impl CrosshairApp {
         // Color & Opacity
         section_header(ui, "Color & Opacity");
         ui.horizontal_wrapped(|ui| {
-            let mut color32 = Color32::from_rgba_unmultiplied(
-                self.config.style.color[0],
-                self.config.style.color[1],
-                self.config.style.color[2],
-                self.config.style.color[3],
-            );
-            if ui.color_edit_button_srgba(&mut color32).changed() {
-                self.config.style.color = [color32.r(), color32.g(), color32.b(), color32.a()];
+            if ui
+                .color_edit_button_srgba_unmultiplied(&mut self.config.style.color)
+                .changed()
+            {
                 self.color_hex_input = format_hex_color(self.config.style.color, true);
                 changed = true;
             }
@@ -1162,14 +1157,12 @@ impl CrosshairApp {
 
                     ui.label("Outline Color");
                     ui.horizontal(|ui| {
-                        let mut oc = Color32::from_rgba_unmultiplied(
-                            self.config.style.outline_color[0],
-                            self.config.style.outline_color[1],
-                            self.config.style.outline_color[2],
-                            self.config.style.outline_color[3],
-                        );
-                        if ui.color_edit_button_srgba(&mut oc).changed() {
-                            self.config.style.outline_color = [oc.r(), oc.g(), oc.b(), oc.a()];
+                        if ui
+                            .color_edit_button_srgba_unmultiplied(
+                                &mut self.config.style.outline_color,
+                            )
+                            .changed()
+                        {
                             self.outline_hex_input =
                                 format_hex_color(self.config.style.outline_color, true);
                             changed = true;
