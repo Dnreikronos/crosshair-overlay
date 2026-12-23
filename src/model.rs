@@ -211,6 +211,8 @@ pub struct AppConfig {
     pub minimize_to_tray_on_close: bool,
     pub keep_on_top_reinforce: bool,
     pub custom_presets: Vec<Preset>,
+    #[serde(default)]
+    pub active_preset: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -225,7 +227,98 @@ impl Default for AppConfig {
             minimize_to_tray_on_close: true,
             keep_on_top_reinforce: true,
             custom_presets: Vec::new(),
+            active_preset: None,
         }
+    }
+}
+
+impl AppConfig {
+    pub fn active_preset_index(&self) -> Option<usize> {
+        let active_name = self.active_preset.as_deref()?;
+        self.custom_presets
+            .iter()
+            .position(|p| p.name == active_name)
+            .or_else(|| {
+                self.custom_presets
+                    .iter()
+                    .position(|p| p.name.eq_ignore_ascii_case(active_name))
+            })
+    }
+
+    pub fn active_preset_is_modified(&self) -> bool {
+        let Some(idx) = self.active_preset_index() else {
+            return false;
+        };
+        self.custom_presets[idx].style != self.style
+    }
+
+    pub fn infer_active_preset_if_unset(&mut self) {
+        if let Some(idx) = self.active_preset_index() {
+            self.active_preset = Some(self.custom_presets[idx].name.clone());
+            return;
+        }
+        self.active_preset = self
+            .custom_presets
+            .iter()
+            .find(|p| p.style == self.style)
+            .map(|p| p.name.clone());
+    }
+
+    pub fn apply_custom_preset(&mut self, index: usize) -> Option<String> {
+        let preset = self.custom_presets.get(index)?;
+        let name = preset.name.clone();
+        self.style = preset.style.clone();
+        self.active_preset = Some(name.clone());
+        Some(name)
+    }
+
+    pub fn save_current_to_preset(&mut self, index: usize) -> Option<String> {
+        let preset = self.custom_presets.get_mut(index)?;
+        preset.style = self.style.clone();
+        let name = preset.name.clone();
+        self.active_preset = Some(name.clone());
+        Some(name)
+    }
+
+    pub fn save_or_create_preset(&mut self, raw_name: &str) -> Option<(String, bool)> {
+        let name = raw_name.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self
+            .custom_presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&name))
+        {
+            existing.style = self.style.clone();
+            let saved_name = existing.name.clone();
+            self.active_preset = Some(saved_name.clone());
+            Some((saved_name, true))
+        } else {
+            self.custom_presets.push(Preset {
+                name: name.clone(),
+                style: self.style.clone(),
+                builtin: false,
+            });
+            self.active_preset = Some(name.clone());
+            Some((name, false))
+        }
+    }
+
+    pub fn delete_custom_preset(&mut self, index: usize) -> Option<String> {
+        if index >= self.custom_presets.len() {
+            return None;
+        }
+        let removed = self.custom_presets.remove(index);
+        if self
+            .active_preset
+            .as_deref()
+            .map(|a| a.eq_ignore_ascii_case(&removed.name))
+            .unwrap_or(false)
+        {
+            self.active_preset = None;
+        }
+        Some(removed.name)
     }
 }
 
@@ -429,6 +522,35 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize");
         let back: AppConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn preset_edit_save_and_delete_workflow() {
+        let mut cfg = AppConfig::default();
+        cfg.style.length = 14.0;
+
+        let (saved_name, updated) = cfg.save_or_create_preset("Main").expect("create preset");
+        assert_eq!(saved_name, "Main");
+        assert!(!updated);
+        assert_eq!(cfg.active_preset.as_deref(), Some("Main"));
+        assert!(!cfg.active_preset_is_modified());
+
+        cfg.style.length = 20.0;
+        assert!(cfg.active_preset_is_modified());
+
+        let idx = cfg.active_preset_index().expect("active index");
+        assert_eq!(cfg.save_current_to_preset(idx).as_deref(), Some("Main"));
+        assert!(!cfg.active_preset_is_modified());
+        assert_eq!(cfg.custom_presets[0].style.length, 20.0);
+
+        // Inference for configs saved before active_preset existed
+        cfg.active_preset = None;
+        cfg.infer_active_preset_if_unset();
+        assert_eq!(cfg.active_preset.as_deref(), Some("Main"));
+
+        // Deleting active preset clears active_preset
+        assert_eq!(cfg.delete_custom_preset(0).as_deref(), Some("Main"));
+        assert_eq!(cfg.active_preset, None);
     }
 }
 
