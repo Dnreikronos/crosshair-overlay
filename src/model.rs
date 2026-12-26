@@ -115,6 +115,18 @@ impl Default for CrosshairStyle {
     }
 }
 
+impl CrosshairStyle {
+    /// Round shapes look the same at every angle.
+    pub fn rotation_is_visible(&self) -> bool {
+        let square_dot = self.center_dot_shape == DotShape::Square;
+        match self.shape {
+            CrosshairShape::Dot => square_dot,
+            CrosshairShape::Circle => self.center_dot && square_dot,
+            _ => true,
+        }
+    }
+}
+
 pub const MAX_LAYERS: usize = 8;
 
 /// A full crosshair: one or more layers, drawn first to last. Never empty.

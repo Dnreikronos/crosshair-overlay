@@ -932,21 +932,7 @@ impl CrosshairApp {
                         .changed();
                     ui.end_row();
 
-                    ui.label("Rotation");
-                    ui.horizontal(|ui| {
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.config.style.layers[layer].rotation_deg, 0.0..=360.0)
-                                    .suffix("°")
-                                    .step_by(1.0),
-                            )
-                            .changed();
-                        if ui.small_button("0°").clicked() {
-                            self.config.style.layers[layer].rotation_deg = 0.0;
-                            changed = true;
-                        }
-                    });
-                    ui.end_row();
+                    changed |= rotation_row(ui, &mut self.config.style.layers[layer].rotation_deg);
 
                     ui.label("Recolor / Tint");
                     ui.horizontal(|ui| {
@@ -1058,8 +1044,12 @@ impl CrosshairApp {
                 | CrosshairShape::Chevron
         );
         let uses_radius = matches!(shape, CrosshairShape::Circle | CrosshairShape::Bracket);
+        let uses_rotation = self.config.style.layers[layer].rotation_is_visible();
 
-        section_header(ui, "Dimensions & Geometry");
+        // A round dot has none of these controls
+        if uses_thickness || uses_rotation {
+            section_header(ui, "Dimensions & Geometry");
+        }
         egui::Grid::new("geometry_grid")
             .num_columns(2)
             .spacing([14.0, 8.0])
@@ -1122,21 +1112,9 @@ impl CrosshairApp {
                     ui.end_row();
                 }
 
-                ui.label("Rotation");
-                ui.horizontal(|ui| {
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.config.style.layers[layer].rotation_deg, 0.0..=360.0)
-                                .suffix("°")
-                                .step_by(1.0),
-                        )
-                        .changed();
-                    if ui.small_button("0°").clicked() {
-                        self.config.style.layers[layer].rotation_deg = 0.0;
-                        changed = true;
-                    }
-                });
-                ui.end_row();
+                if uses_rotation {
+                    changed |= rotation_row(ui, &mut self.config.style.layers[layer].rotation_deg);
+                }
 
                 if uses_thickness && shape != CrosshairShape::Circle {
                     ui.label("Line Caps");
@@ -1147,7 +1125,9 @@ impl CrosshairApp {
                 }
             });
 
-        ui.add_space(12.0);
+        if uses_thickness || uses_rotation {
+            ui.add_space(12.0);
+        }
 
         // Center Dot
         section_header(ui, "Center Dot");
@@ -1588,6 +1568,27 @@ fn choice_button(ui: &mut egui::Ui, selected: bool, text: impl Into<String>) -> 
     };
     ui.add(egui::Button::new(RichText::new(text).color(text_color)).fill(fill))
         .clicked()
+}
+
+fn rotation_row(ui: &mut egui::Ui, degrees: &mut f32) -> bool {
+    let mut changed = false;
+    ui.label("Rotation");
+    ui.horizontal(|ui| {
+        changed |= ui
+            .add(
+                egui::Slider::new(degrees, 0.0..=360.0)
+                    .suffix("°")
+                    .step_by(1.0),
+            )
+            .changed();
+        let reset = egui::Button::new("Reset").small();
+        if ui.add_enabled(*degrees != 0.0, reset).clicked() {
+            *degrees = 0.0;
+            changed = true;
+        }
+    });
+    ui.end_row();
+    changed
 }
 
 fn section_header(ui: &mut egui::Ui, text: &str) {
