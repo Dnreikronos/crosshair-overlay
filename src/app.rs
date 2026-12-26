@@ -1,3 +1,5 @@
+mod games;
+
 use crate::history::History;
 use crate::model::{
     builtin_presets, format_hex_color, parse_hex_color, AppConfig, CrosshairShape,
@@ -23,6 +25,7 @@ const IMAGE_EXTENSIONS: &[&str] = &["png", "webp", "jpg", "jpeg", "bmp", "ico"];
 enum ActiveTab {
     Designer,
     Presets,
+    Games,
     Settings,
 }
 
@@ -73,6 +76,11 @@ pub struct CrosshairApp {
     history: History,
     active_layer: usize,
     share_code_input: String,
+    new_game_exe: String,
+    /// Program with focus, or `None` while it is this window.
+    focused_exe: Option<String>,
+    /// Programs focused since launch, newest first, offered when adding a game.
+    recent_exes: Vec<String>,
     new_preset_name: String,
     color_hex_input: String,
     outline_hex_input: String,
@@ -117,6 +125,9 @@ impl CrosshairApp {
             screenshot: None,
             active_layer: 0,
             share_code_input: String::new(),
+            new_game_exe: String::new(),
+            focused_exe: None,
+            recent_exes: Vec::new(),
             new_preset_name: String::new(),
             color_hex_input,
             outline_hex_input,
@@ -162,6 +173,15 @@ impl CrosshairApp {
         }
     }
 
+    fn hidden_by_focus(&self) -> bool {
+        self.config.only_in_games
+            && !self.config.game_profiles.is_empty()
+            && self
+                .focused_exe
+                .as_deref()
+                .is_some_and(|exe| self.config.profile_for(exe).is_none())
+    }
+
     fn current_center(&self) -> (i32, i32) {
         let base = resolve_monitor(&self.monitors, self.config.selected_monitor.as_deref())
             .map(|m| m.center())
@@ -175,7 +195,7 @@ impl CrosshairApp {
             self.preview_dirty = true;
         }
         let center = self.current_center();
-        let options = OverlayOptions::from(&self.config);
+        let options = OverlayOptions::new(&self.config, self.hidden_by_focus());
         self.overlay
             .update_visuals(options, center, &self.rendered);
         self.dirty_since = Some(Instant::now());
@@ -226,6 +246,7 @@ impl CrosshairApp {
                     self.config.nudge_offset(dx, dy);
                     self.sync_overlay(false);
                 }
+                OverlayEvent::FocusChanged { exe, is_self } => self.on_focus_changed(exe, is_self),
                 OverlayEvent::VisibilityToggled(vis) => {
                     self.config.overlay_enabled = vis;
                     self.dirty_since = Some(Instant::now());
@@ -279,7 +300,8 @@ impl CrosshairApp {
 
                     ui.add_space(10.0);
 
-                    let (pill_bg, pill_fg, pill_text) = if self.config.overlay_enabled {
+                    let shown = self.config.overlay_enabled && !self.hidden_by_focus();
+                    let (pill_bg, pill_fg, pill_text) = if shown {
                         (
                             Color32::from_rgb(16, 68, 56),
                             Color32::from_rgb(65, 245, 195),
@@ -289,7 +311,11 @@ impl CrosshairApp {
                         (
                             Color32::from_rgb(52, 42, 46),
                             Color32::from_rgb(220, 140, 150),
-                            "HIDDEN",
+                            if self.config.overlay_enabled {
+                                "WAITING FOR GAME"
+                            } else {
+                                "HIDDEN"
+                            },
                         )
                     };
                     egui::Frame::new()
@@ -727,6 +753,7 @@ impl CrosshairApp {
                     for (tab, label) in [
                         (ActiveTab::Designer, "Designer"),
                         (ActiveTab::Presets, "Presets"),
+                        (ActiveTab::Games, "Games"),
                         (ActiveTab::Settings, "Hotkey & Settings"),
                     ] {
                         let active = self.active_tab == tab;
@@ -767,6 +794,7 @@ impl CrosshairApp {
                 egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
                     ActiveTab::Designer => self.ui_designer_tab(ui),
                     ActiveTab::Presets => self.ui_presets_tab(ui),
+                    ActiveTab::Games => self.ui_games_tab(ui),
                     ActiveTab::Settings => self.ui_settings_tab(ui),
                 });
             });

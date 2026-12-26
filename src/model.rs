@@ -315,6 +315,32 @@ pub struct Preset {
     pub builtin: bool,
 }
 
+/// Settings applied when the given program gets focus.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GameProfile {
+    /// File name only, e.g. `cs2.exe`.
+    pub exe: String,
+    /// Saved preset to load. `None` keeps the current crosshair.
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Monitor device name. `None` keeps the current monitor.
+    #[serde(default)]
+    pub monitor: Option<String>,
+}
+
+/// Reduces a typed name or full path to a file name ending in `.exe`.
+pub fn normalize_exe_name(input: &str) -> Option<String> {
+    let name = input.trim().trim_matches('"').rsplit(['\\', '/']).next()?;
+    if name.is_empty() {
+        return None;
+    }
+    if name.to_ascii_lowercase().ends_with(".exe") {
+        Some(name.to_string())
+    } else {
+        Some(format!("{name}.exe"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -331,6 +357,9 @@ pub struct AppConfig {
     pub keep_on_top_reinforce: bool,
     pub custom_presets: Vec<Preset>,
     pub active_preset: Option<String>,
+    pub game_profiles: Vec<GameProfile>,
+    /// Hide the overlay unless a listed game has focus. No effect while the list is empty.
+    pub only_in_games: bool,
 }
 
 impl Default for AppConfig {
@@ -351,6 +380,8 @@ impl Default for AppConfig {
             keep_on_top_reinforce: true,
             custom_presets: Vec::new(),
             active_preset: None,
+            game_profiles: Vec::new(),
+            only_in_games: true,
         }
     }
 }
@@ -406,6 +437,37 @@ impl AppConfig {
         self.apply_custom_preset(next)
     }
 
+    pub fn profile_for(&self, exe: &str) -> Option<&GameProfile> {
+        self.game_profiles
+            .iter()
+            .find(|p| p.exe.eq_ignore_ascii_case(exe))
+    }
+
+    /// Applies the profile of a program that just got focus. A preset that is already active is
+    /// left alone so unsaved edits survive switching between the game and the settings window.
+    /// Returns whether anything changed.
+    pub fn apply_profile_for(&mut self, exe: &str) -> bool {
+        let Some(profile) = self.profile_for(exe).cloned() else {
+            return false;
+        };
+        let mut changed = false;
+        if profile.monitor.is_some() && profile.monitor != self.selected_monitor {
+            self.selected_monitor = profile.monitor;
+            changed = true;
+        }
+        if profile.preset.is_some() && profile.preset != self.active_preset {
+            let index = self
+                .custom_presets
+                .iter()
+                .position(|p| Some(&p.name) == profile.preset.as_ref());
+            if let Some(index) = index {
+                self.apply_custom_preset(index);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn nudge_offset(&mut self, dx: i32, dy: i32) {
         self.offset_x = (self.offset_x + dx).clamp(-MAX_OFFSET, MAX_OFFSET);
         self.offset_y = (self.offset_y + dy).clamp(-MAX_OFFSET, MAX_OFFSET);
@@ -456,6 +518,11 @@ impl AppConfig {
             .unwrap_or(false)
         {
             self.active_preset = None;
+        }
+        for profile in &mut self.game_profiles {
+            if profile.preset.as_ref() == Some(&removed.name) {
+                profile.preset = None;
+            }
         }
         Some(removed.name)
     }
@@ -787,4 +854,40 @@ mod tests {
         assert_eq!(cfg.cycle_preset().as_deref(), Some("A"));
         assert_eq!(cfg.cycle_preset().as_deref(), Some("B"));
     }
-}
+
+    #[test]
+    fn game_profile_applies_preset_and_monitor() {
+        let mut cfg = AppConfig::default();
+        cfg.save_or_create_preset("Main");
+        cfg.style.layers[0].length = 33.0;
+        cfg.save_or_create_preset("Other");
+        cfg.game_profiles.push(GameProfile {
+            exe: "cs2.exe".into(),
+            preset: Some("Main".into()),
+            monitor: Some("DISPLAY2".into()),
+        });
+
+        assert!(!cfg.apply_profile_for("notepad.exe"));
+        assert!(cfg.apply_profile_for("CS2.exe"));
+        assert_eq!(cfg.active_preset.as_deref(), Some("Main"));
+        assert_eq!(cfg.selected_monitor.as_deref(), Some("DISPLAY2"));
+
+        // Unsaved edits to the profile's own preset survive refocusing the game
+        cfg.style.layers[0].length = 50.0;
+        assert!(!cfg.apply_profile_for("cs2.exe"));
+        assert_eq!(cfg.style.layers[0].length, 50.0);
+
+        cfg.delete_custom_preset(0);
+        assert_eq!(cfg.game_profiles[0].preset, None);
+    }
+
+    #[test]
+    fn normalizes_exe_names() {
+        assert_eq!(normalize_exe_name(" cs2 ").as_deref(), Some("cs2.exe"));
+        assert_eq!(
+            normalize_exe_name(r#""C:\Games\Foo\Game.EXE""#).as_deref(),
+            Some("Game.EXE")
+        );
+        assert_eq!(normalize_exe_name("  "), None);
+    }
+}

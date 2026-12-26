@@ -41,7 +41,7 @@ fn main() -> eframe::Result<()> {
     let initial_rendered = render_crosshair(&config.style, &mut image_cache);
 
     let overlay = OverlayHandle::spawn(
-        OverlayOptions::from(&config),
+        OverlayOptions::new(&config, false),
         initial_center,
         &initial_rendered,
         Hotkeys::from(&config),

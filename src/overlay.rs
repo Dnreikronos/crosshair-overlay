@@ -7,6 +7,8 @@ pub enum OverlayEvent {
     VisibilityToggled(bool),
     CyclePreset,
     Nudge { dx: i32, dy: i32 },
+    /// A different program got focus.
+    FocusChanged { exe: String, is_self: bool },
     ShowSettingsWindow,
     QuitRequested,
 }
@@ -30,14 +32,18 @@ impl From<&AppConfig> for Hotkeys {
 
 #[derive(Debug, Clone, Copy)]
 pub struct OverlayOptions {
+    /// The user's own show/hide switch.
     pub visible: bool,
+    /// Hidden because no listed game has focus.
+    pub focus_hidden: bool,
     pub keep_on_top_reinforce: bool,
 }
 
-impl From<&AppConfig> for OverlayOptions {
-    fn from(config: &AppConfig) -> Self {
+impl OverlayOptions {
+    pub fn new(config: &AppConfig, focus_hidden: bool) -> Self {
         Self {
             visible: config.overlay_enabled,
+            focus_hidden,
             keep_on_top_reinforce: config.keep_on_top_reinforce,
         }
     }
@@ -226,16 +232,20 @@ mod win32_impl {
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
-        WPARAM,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, INVALID_HANDLE_VALUE, LPARAM,
+        LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
         IntersectRect, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
     };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_DOWN,
         VK_LEFT, VK_RIGHT, VK_UP,
@@ -247,8 +257,9 @@ mod win32_impl {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu,
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, IsIconic, IsWindowVisible, KillTimer,
+        DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        KillTimer,
         PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
         UpdateLayeredWindow, ASFW_ANY, GWLP_USERDATA, GW_HWNDPREV, HICON, HWND_TOPMOST, ICONINFO,
@@ -279,6 +290,8 @@ mod win32_impl {
     const LAST_HOTKEY_ID: i32 = 6;
 
     const TOPMOST_TIMER_ID: usize = 1;
+    const FOCUS_TIMER_ID: usize = 2;
+    const FOCUS_POLL_MS: u32 = 250;
     const MAX_WINDOWS_ABOVE: usize = 512;
     const TRAY_UID: u32 = 1001;
 
@@ -334,6 +347,14 @@ mod win32_impl {
         icon_active: HICON,
         icon_inactive: HICON,
         tray_added: bool,
+        foreground_pid: u32,
+    }
+
+    impl WindowContext {
+        fn should_show(&self) -> bool {
+            let options = self.shared.lock().map(|s| s.options);
+            options.is_ok_and(|o| o.visible && !o.focus_hidden)
+        }
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -504,7 +525,7 @@ mod win32_impl {
 
         update_tray(hwnd, ctx, options.visible, &hotkey_label);
 
-        if !options.visible || w <= 0 || h <= 0 || pixels.len() != (w * h * 4) as usize {
+        if !ctx.should_show() || w <= 0 || h <= 0 || pixels.len() != (w * h * 4) as usize {
             ShowWindow(hwnd, SW_HIDE);
             return;
         }
@@ -570,6 +591,44 @@ mod win32_impl {
         );
     }
 
+    /// Looks the name up in a process snapshot, so no handle to the game is ever opened.
+    pub(super) unsafe fn process_exe_name(pid: u32) -> Option<String> {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut name = None;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32ProcessID == pid {
+                let file = &entry.szExeFile;
+                let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+                name = Some(String::from_utf16_lossy(&file[..len]));
+                break;
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        name
+    }
+
+    unsafe fn poll_foreground_app(ctx: &mut WindowContext) {
+        let mut pid = 0;
+        // There is briefly no foreground window while Windows switches between two.
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        if pid == 0 || pid == ctx.foreground_pid {
+            return;
+        }
+        let Some(exe) = process_exe_name(pid) else {
+            return;
+        };
+        ctx.foreground_pid = pid;
+        let is_self = pid == GetCurrentProcessId();
+        wake_settings_window(&ctx.shared, OverlayEvent::FocusChanged { exe, is_self });
+    }
+
     /// Whether a visible window sits above `hwnd` and overlaps it.
     pub(super) unsafe fn is_covered(hwnd: HWND) -> bool {
         let mut own: RECT = zeroed();
@@ -633,7 +692,8 @@ mod win32_impl {
             }
             OverlayEvent::VisibilityToggled(_)
             | OverlayEvent::CyclePreset
-            | OverlayEvent::Nudge { .. } => {
+            | OverlayEvent::Nudge { .. }
+            | OverlayEvent::FocusChanged { .. } => {
                 if let Some(ctx) = egui_ctx {
                     ctx.request_repaint();
                 }
@@ -744,13 +804,17 @@ mod win32_impl {
                 0
             }
             WM_TIMER => {
+                if wparam == FOCUS_TIMER_ID && !ptr.is_null() {
+                    poll_foreground_app(&mut *ptr);
+                }
                 if wparam == TOPMOST_TIMER_ID && !ptr.is_null() {
                     let ctx = &*ptr;
-                    let reinforce = ctx
-                        .shared
-                        .lock()
-                        .map(|s| s.options.visible && s.options.keep_on_top_reinforce)
-                        .unwrap_or(false);
+                    let reinforce = ctx.should_show()
+                        && ctx
+                            .shared
+                            .lock()
+                            .map(|s| s.options.keep_on_top_reinforce)
+                            .unwrap_or(false);
                     // Re-raising a window that is already on top is needless work for DWM mid-game.
                     if reinforce && is_covered(hwnd) {
                         SetWindowPos(
@@ -798,7 +862,9 @@ mod win32_impl {
                 0
             }
             WM_DESTROY => {
-                KillTimer(hwnd, TOPMOST_TIMER_ID);
+                for timer in [TOPMOST_TIMER_ID, FOCUS_TIMER_ID] {
+                    KillTimer(hwnd, timer);
+                }
                 unregister_hotkeys(hwnd);
                 if !ptr.is_null() {
                     let mut ctx = Box::from_raw(ptr);
@@ -874,6 +940,7 @@ mod win32_impl {
                 icon_active,
                 icon_inactive,
                 tray_added: false,
+                foreground_pid: 0,
             });
 
             apply_hotkeys(hwnd, &ctx.shared);
@@ -887,6 +954,7 @@ mod win32_impl {
             }
 
             SetTimer(hwnd, TOPMOST_TIMER_ID, 1500, None);
+            SetTimer(hwnd, FOCUS_TIMER_ID, FOCUS_POLL_MS, None);
 
             let mut msg: MSG = zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -899,7 +967,7 @@ mod win32_impl {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::win32_impl::{acquire_named_mutex, is_covered};
+    use super::win32_impl::{acquire_named_mutex, is_covered, process_exe_name};
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -958,6 +1026,17 @@ mod tests {
                 DestroyWindow(hwnd);
             }
         }
+    }
+
+    #[test]
+    fn finds_exe_name_of_running_process() {
+        let own_path = std::env::current_exe().unwrap();
+        let own_name = own_path.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            unsafe { process_exe_name(std::process::id()) },
+            Some(own_name)
+        );
+        assert_eq!(unsafe { process_exe_name(u32::MAX) }, None);
     }
 
     #[test]
