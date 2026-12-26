@@ -13,7 +13,11 @@ pub fn load_config() -> AppConfig {
         return AppConfig::default();
     };
     match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| {
+            // The next autosave would overwrite the file, so keep the unreadable one.
+            let _ = fs::copy(&path, path.with_extension("unreadable.json"));
+            AppConfig::default()
+        }),
         Err(_) => AppConfig::default(),
     }
 }
