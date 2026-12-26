@@ -267,6 +267,36 @@ impl NudgeConfig {
     }
 }
 
+/// What the right mouse button (aim down sights in most shooters) does to the crosshair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AimHide {
+    #[default]
+    Off,
+    Hold,
+    Toggle,
+}
+
+impl AimHide {
+    pub const ALL: [AimHide; 3] = [AimHide::Off, AimHide::Hold, AimHide::Toggle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AimHide::Off => "Never",
+            AimHide::Hold => "While held",
+            AimHide::Toggle => "On each click",
+        }
+    }
+
+    /// Whether the crosshair should be hidden, given the previous state and the button.
+    pub fn next(self, hidden: bool, was_down: bool, is_down: bool) -> bool {
+        match self {
+            AimHide::Off => false,
+            AimHide::Hold => is_down,
+            AimHide::Toggle => hidden ^ (is_down && !was_down),
+        }
+    }
+}
+
 pub const HOTKEY_CHOICES: &[(u32, &str)] = &[
     (0x58, "X"),
     (0x43, "C"),
@@ -353,6 +383,7 @@ pub struct AppConfig {
     pub hotkey: HotkeyConfig,
     pub cycle_hotkey: HotkeyConfig,
     pub nudge: NudgeConfig,
+    pub aim_hide: AimHide,
     pub minimize_to_tray_on_close: bool,
     pub keep_on_top_reinforce: bool,
     pub custom_presets: Vec<Preset>,
@@ -376,6 +407,7 @@ impl Default for AppConfig {
                 ..HotkeyConfig::default()
             },
             nudge: NudgeConfig::default(),
+            aim_hide: AimHide::default(),
             minimize_to_tray_on_close: true,
             keep_on_top_reinforce: true,
             custom_presets: Vec::new(),
@@ -889,5 +921,16 @@ mod tests {
             Some("Game.EXE")
         );
         assert_eq!(normalize_exe_name("  "), None);
+    }
+
+    #[test]
+    fn aim_hide_modes() {
+        assert!(!AimHide::Off.next(true, false, true));
+        assert!(AimHide::Hold.next(false, false, true));
+        assert!(!AimHide::Hold.next(true, true, false));
+        assert!(AimHide::Toggle.next(false, false, true));
+        assert!(AimHide::Toggle.next(true, true, true));
+        assert!(AimHide::Toggle.next(true, true, false));
+        assert!(!AimHide::Toggle.next(true, false, true));
     }
 }

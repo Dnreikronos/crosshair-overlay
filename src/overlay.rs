@@ -1,4 +1,4 @@
-use crate::model::{AppConfig, HotkeyConfig, NudgeConfig};
+use crate::model::{AimHide, AppConfig, HotkeyConfig, NudgeConfig};
 use crate::renderer::{render_app_icon, RenderedCrosshair};
 use std::sync::{Arc, Mutex};
 
@@ -36,6 +36,7 @@ pub struct OverlayOptions {
     pub visible: bool,
     /// Hidden because no listed game has focus.
     pub focus_hidden: bool,
+    pub aim_hide: AimHide,
     pub keep_on_top_reinforce: bool,
 }
 
@@ -44,6 +45,7 @@ impl OverlayOptions {
         Self {
             visible: config.overlay_enabled,
             focus_hidden,
+            aim_hide: config.aim_hide,
             keep_on_top_reinforce: config.keep_on_top_reinforce,
         }
     }
@@ -247,8 +249,8 @@ mod win32_impl {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_DOWN,
-        VK_LEFT, VK_RIGHT, VK_UP,
+        GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+        MOD_SHIFT, VK_DOWN, VK_LEFT, VK_RBUTTON, VK_RIGHT, VK_UP,
     };
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -291,7 +293,9 @@ mod win32_impl {
 
     const TOPMOST_TIMER_ID: usize = 1;
     const FOCUS_TIMER_ID: usize = 2;
+    const AIM_TIMER_ID: usize = 3;
     const FOCUS_POLL_MS: u32 = 250;
+    const AIM_POLL_MS: u32 = 10;
     const MAX_WINDOWS_ABOVE: usize = 512;
     const TRAY_UID: u32 = 1001;
 
@@ -348,12 +352,15 @@ mod win32_impl {
         icon_inactive: HICON,
         tray_added: bool,
         foreground_pid: u32,
+        self_focused: bool,
+        aim_button_down: bool,
+        aim_hidden: bool,
     }
 
     impl WindowContext {
         fn should_show(&self) -> bool {
             let options = self.shared.lock().map(|s| s.options);
-            options.is_ok_and(|o| o.visible && !o.focus_hidden)
+            options.is_ok_and(|o| o.visible && !o.focus_hidden) && !self.aim_hidden
         }
     }
 
@@ -525,7 +532,15 @@ mod win32_impl {
 
         update_tray(hwnd, ctx, options.visible, &hotkey_label);
 
-        if !ctx.should_show() || w <= 0 || h <= 0 || pixels.len() != (w * h * 4) as usize {
+        if options.aim_hide != AimHide::Off && options.visible && !options.focus_hidden {
+            SetTimer(hwnd, AIM_TIMER_ID, AIM_POLL_MS, None);
+        } else {
+            KillTimer(hwnd, AIM_TIMER_ID);
+            ctx.aim_hidden = false;
+            ctx.aim_button_down = false;
+        }
+
+        if w <= 0 || h <= 0 || pixels.len() != (w * h * 4) as usize {
             ShowWindow(hwnd, SW_HIDE);
             return;
         }
@@ -579,6 +594,13 @@ mod win32_impl {
         DeleteDC(hdc_mem);
         ReleaseDC(null_mut(), hdc_screen);
 
+        // The bitmap above is uploaded even while hidden, so releasing the aim button can reveal
+        // the window without redrawing it.
+        if !ctx.should_show() {
+            ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetWindowPos(
             hwnd,
@@ -589,6 +611,26 @@ mod win32_impl {
             h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+    }
+
+    /// Polls the button instead of installing a mouse hook, which would add latency to every
+    /// mouse event on the system and can upset anti-cheat software.
+    unsafe fn poll_aim_button(hwnd: HWND, ctx: &mut WindowContext) {
+        let mode = ctx
+            .shared
+            .lock()
+            .map(|s| s.options.aim_hide)
+            .unwrap_or_default();
+        let is_down = GetAsyncKeyState(VK_RBUTTON as i32) < 0;
+        let hidden =
+            !ctx.self_focused && mode.next(ctx.aim_hidden, ctx.aim_button_down, is_down);
+        ctx.aim_button_down = is_down;
+
+        if hidden != ctx.aim_hidden {
+            ctx.aim_hidden = hidden;
+            let show = ctx.should_show();
+            ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
     }
 
     /// Looks the name up in a process snapshot, so no handle to the game is ever opened.
@@ -614,7 +656,7 @@ mod win32_impl {
         name
     }
 
-    unsafe fn poll_foreground_app(ctx: &mut WindowContext) {
+    unsafe fn poll_foreground_app(hwnd: HWND, ctx: &mut WindowContext) {
         let mut pid = 0;
         // There is briefly no foreground window while Windows switches between two.
         GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
@@ -625,7 +667,12 @@ mod win32_impl {
             return;
         };
         ctx.foreground_pid = pid;
-        let is_self = pid == GetCurrentProcessId();
+        ctx.self_focused = pid == GetCurrentProcessId();
+        if ctx.aim_hidden {
+            ctx.aim_hidden = false;
+            apply_overlay_visuals(hwnd, ctx);
+        }
+        let is_self = ctx.self_focused;
         wake_settings_window(&ctx.shared, OverlayEvent::FocusChanged { exe, is_self });
     }
 
@@ -804,8 +851,11 @@ mod win32_impl {
                 0
             }
             WM_TIMER => {
+                if wparam == AIM_TIMER_ID && !ptr.is_null() {
+                    poll_aim_button(hwnd, &mut *ptr);
+                }
                 if wparam == FOCUS_TIMER_ID && !ptr.is_null() {
-                    poll_foreground_app(&mut *ptr);
+                    poll_foreground_app(hwnd, &mut *ptr);
                 }
                 if wparam == TOPMOST_TIMER_ID && !ptr.is_null() {
                     let ctx = &*ptr;
@@ -862,7 +912,7 @@ mod win32_impl {
                 0
             }
             WM_DESTROY => {
-                for timer in [TOPMOST_TIMER_ID, FOCUS_TIMER_ID] {
+                for timer in [TOPMOST_TIMER_ID, FOCUS_TIMER_ID, AIM_TIMER_ID] {
                     KillTimer(hwnd, timer);
                 }
                 unregister_hotkeys(hwnd);
@@ -941,6 +991,9 @@ mod win32_impl {
                 icon_inactive,
                 tray_added: false,
                 foreground_pid: 0,
+                self_focused: false,
+                aim_button_down: false,
+                aim_hidden: false,
             });
 
             apply_hotkeys(hwnd, &ctx.shared);

@@ -2,7 +2,7 @@ mod games;
 
 use crate::history::History;
 use crate::model::{
-    builtin_presets, format_hex_color, parse_hex_color, AppConfig, CrosshairShape,
+    builtin_presets, format_hex_color, parse_hex_color, AimHide, AppConfig, CrosshairShape,
     CrosshairStyle, DotShape, HotkeyConfig, NudgeConfig, vk_code_label, HOTKEY_CHOICES, MAX_LAYERS,
     MAX_OFFSET,
 };
@@ -1685,6 +1685,14 @@ impl CrosshairApp {
         ui.add_space(16.0);
         section_header(ui, "Window & Overlay Behavior");
         let mut settings_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Hide crosshair on right-click (aiming):");
+            for mode in AimHide::ALL {
+                settings_changed |= ui
+                    .selectable_value(&mut self.config.aim_hide, mode, mode.label())
+                    .changed();
+            }
+        });
         settings_changed |= ui
             .checkbox(
                 &mut self.config.minimize_to_tray_on_close,
