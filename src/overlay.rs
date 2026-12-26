@@ -1,12 +1,46 @@
-use crate::model::HotkeyConfig;
+use crate::model::{AppConfig, HotkeyConfig, NudgeConfig};
 use crate::renderer::{render_app_icon, RenderedCrosshair};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
 pub enum OverlayEvent {
     VisibilityToggled(bool),
+    CyclePreset,
+    Nudge { dx: i32, dy: i32 },
     ShowSettingsWindow,
     QuitRequested,
+}
+
+#[derive(Debug, Clone)]
+pub struct Hotkeys {
+    toggle: HotkeyConfig,
+    cycle: HotkeyConfig,
+    nudge: NudgeConfig,
+}
+
+impl From<&AppConfig> for Hotkeys {
+    fn from(config: &AppConfig) -> Self {
+        Self {
+            toggle: config.hotkey.clone(),
+            cycle: config.cycle_hotkey.clone(),
+            nudge: config.nudge.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayOptions {
+    pub visible: bool,
+    pub keep_on_top_reinforce: bool,
+}
+
+impl From<&AppConfig> for OverlayOptions {
+    fn from(config: &AppConfig) -> Self {
+        Self {
+            visible: config.overlay_enabled,
+            keep_on_top_reinforce: config.keep_on_top_reinforce,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -17,39 +51,36 @@ pub struct OverlayHandle {
 }
 
 struct OverlayShared {
-    visible: bool,
+    options: OverlayOptions,
     center_x: i32,
     center_y: i32,
     width: i32,
     height: i32,
     bgra_premul: Vec<u8>,
-    hotkey: HotkeyConfig,
-    hotkey_dirty: bool,
-    hotkey_error: Option<String>,
-    keep_on_top_reinforce: bool,
+    hotkeys: Hotkeys,
+    hotkeys_dirty: bool,
+    hotkey_errors: Vec<String>,
     events: Vec<OverlayEvent>,
     egui_ctx: Option<eframe::egui::Context>,
 }
 
 impl OverlayHandle {
     pub fn spawn(
-        initial_visible: bool,
+        options: OverlayOptions,
         center: (i32, i32),
         rendered: &RenderedCrosshair,
-        hotkey: HotkeyConfig,
-        keep_on_top_reinforce: bool,
+        hotkeys: Hotkeys,
     ) -> Self {
         let shared = Arc::new(Mutex::new(OverlayShared {
-            visible: initial_visible,
+            options,
             center_x: center.0,
             center_y: center.1,
             width: rendered.width as i32,
             height: rendered.height as i32,
             bgra_premul: rendered.bgra_premul.clone(),
-            hotkey,
-            hotkey_dirty: true,
-            hotkey_error: None,
-            keep_on_top_reinforce,
+            hotkeys,
+            hotkeys_dirty: true,
+            hotkey_errors: Vec::new(),
             events: Vec::new(),
             egui_ctx: None,
         }));
@@ -84,36 +115,34 @@ impl OverlayHandle {
 
     pub fn update_visuals(
         &self,
-        visible: bool,
+        options: OverlayOptions,
         center: (i32, i32),
         rendered: &RenderedCrosshair,
-        keep_on_top_reinforce: bool,
     ) {
         if let Ok(mut s) = self.shared.lock() {
-            s.visible = visible;
+            s.options = options;
             s.center_x = center.0;
             s.center_y = center.1;
             s.width = rendered.width as i32;
             s.height = rendered.height as i32;
             s.bgra_premul.clone_from(&rendered.bgra_premul);
-            s.keep_on_top_reinforce = keep_on_top_reinforce;
         }
         self.post_update();
     }
 
-    pub fn update_hotkey(&self, hotkey: HotkeyConfig) {
+    pub fn update_hotkeys(&self, hotkeys: Hotkeys) {
         if let Ok(mut s) = self.shared.lock() {
-            s.hotkey = hotkey;
-            s.hotkey_dirty = true;
+            s.hotkeys = hotkeys;
+            s.hotkeys_dirty = true;
         }
         self.post_update();
     }
 
-    pub fn hotkey_error(&self) -> Option<String> {
+    pub fn hotkey_errors(&self) -> Vec<String> {
         self.shared
             .lock()
-            .ok()
-            .and_then(|s| s.hotkey_error.clone())
+            .map(|s| s.hotkey_errors.clone())
+            .unwrap_or_default()
     }
 
     pub fn drain_events(&self) -> Vec<OverlayEvent> {
@@ -208,7 +237,8 @@ mod win32_impl {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_DOWN,
+        VK_LEFT, VK_RIGHT, VK_UP,
     };
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -218,14 +248,14 @@ mod win32_impl {
         AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu,
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
         DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, IsWindowVisible, KillTimer,
+        GetWindowRect, IsIconic, IsWindowVisible, KillTimer,
         PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
         UpdateLayeredWindow, ASFW_ANY, GWLP_USERDATA, GW_HWNDPREV, HICON, HWND_TOPMOST, ICONINFO,
         MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
@@ -237,7 +267,17 @@ mod win32_impl {
     const SINGLE_INSTANCE_MUTEX: &str = "Local\\CrosshairOverlay_SingleInstance_Mutex";
     const OVERLAY_CLASS_NAME: &str = "CrosshairOverlayLayeredWnd";
 
-    const HOTKEY_ID: i32 = 1;
+    const TOGGLE_HOTKEY_ID: i32 = 1;
+    const CYCLE_HOTKEY_ID: i32 = 2;
+    /// Hotkey id, arrow key, and the movement it causes.
+    const NUDGES: [(i32, u16, i32, i32); 4] = [
+        (3, VK_LEFT, -1, 0),
+        (4, VK_RIGHT, 1, 0),
+        (5, VK_UP, 0, -1),
+        (6, VK_DOWN, 0, 1),
+    ];
+    const LAST_HOTKEY_ID: i32 = 6;
+
     const TOPMOST_TIMER_ID: usize = 1;
     const MAX_WINDOWS_ABOVE: usize = 512;
     const TRAY_UID: u32 = 1001;
@@ -387,21 +427,14 @@ mod win32_impl {
         }
     }
 
-    unsafe fn apply_hotkey(hwnd: HWND, shared: &Arc<Mutex<OverlayShared>>) {
-        let (dirty, cfg) = {
-            let Ok(mut s) = shared.lock() else { return };
-            if !s.hotkey_dirty {
-                return;
-            }
-            s.hotkey_dirty = false;
-            (true, s.hotkey.clone())
-        };
-        if !dirty {
-            return;
+    unsafe fn unregister_hotkeys(hwnd: HWND) {
+        for id in 1..=LAST_HOTKEY_ID {
+            UnregisterHotKey(hwnd, id);
         }
+    }
 
-        let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
-        let mut mods = MOD_NOREPEAT;
+    unsafe fn register_hotkey(hwnd: HWND, id: i32, cfg: &HotkeyConfig, repeat: bool) -> bool {
+        let mut mods = if repeat { 0 } else { MOD_NOREPEAT };
         if cfg.ctrl {
             mods |= MOD_CONTROL;
         }
@@ -412,16 +445,43 @@ mod win32_impl {
             mods |= MOD_SHIFT;
         }
 
-        let ok = RegisterHotKey(hwnd, HOTKEY_ID, mods, cfg.vk_code);
-        if let Ok(mut s) = shared.lock() {
-            if ok == 0 {
-                s.hotkey_error = Some(format!(
-                    "Could not register {} (already used by another app)",
-                    cfg.display_string()
-                ));
-            } else {
-                s.hotkey_error = None;
+        RegisterHotKey(hwnd, id, mods, cfg.vk_code) != 0
+    }
+
+    unsafe fn apply_hotkeys(hwnd: HWND, shared: &Arc<Mutex<OverlayShared>>) {
+        let hotkeys = {
+            let Ok(mut s) = shared.lock() else { return };
+            if !s.hotkeys_dirty {
+                return;
             }
+            s.hotkeys_dirty = false;
+            s.hotkeys.clone()
+        };
+
+        unregister_hotkeys(hwnd);
+        let mut failed = Vec::new();
+        for (id, cfg) in [
+            (TOGGLE_HOTKEY_ID, &hotkeys.toggle),
+            (CYCLE_HOTKEY_ID, &hotkeys.cycle),
+        ] {
+            if !register_hotkey(hwnd, id, cfg, false) {
+                failed.push(cfg.display_string());
+            }
+        }
+        if hotkeys.nudge.enabled {
+            for (id, vk, _, _) in NUDGES {
+                let cfg = hotkeys.nudge.hotkey(vk as u32);
+                if !register_hotkey(hwnd, id, &cfg, true) {
+                    failed.push(cfg.display_string());
+                }
+            }
+        }
+
+        if let Ok(mut s) = shared.lock() {
+            s.hotkey_errors = failed
+                .iter()
+                .map(|keys| format!("Could not register {keys} (already in use)"))
+                .collect();
             if let Some(egui_ctx) = &s.egui_ctx {
                 egui_ctx.request_repaint();
             }
@@ -429,22 +489,22 @@ mod win32_impl {
     }
 
     unsafe fn apply_overlay_visuals(hwnd: HWND, ctx: &mut WindowContext) {
-        let (visible, cx, cy, w, h, pixels, hotkey_label) = {
+        let (options, cx, cy, w, h, pixels, hotkey_label) = {
             let Ok(s) = ctx.shared.lock() else { return };
             (
-                s.visible,
+                s.options,
                 s.center_x,
                 s.center_y,
                 s.width,
                 s.height,
                 s.bgra_premul.clone(),
-                s.hotkey.display_string(),
+                s.hotkeys.toggle.display_string(),
             )
         };
 
-        update_tray(hwnd, ctx, visible, &hotkey_label);
+        update_tray(hwnd, ctx, options.visible, &hotkey_label);
 
-        if !visible || w <= 0 || h <= 0 || pixels.len() != (w * h * 4) as usize {
+        if !options.visible || w <= 0 || h <= 0 || pixels.len() != (w * h * 4) as usize {
             ShowWindow(hwnd, SW_HIDE);
             return;
         }
@@ -571,9 +631,17 @@ mod win32_impl {
                     ctx.request_repaint();
                 }
             }
-            OverlayEvent::VisibilityToggled(_) => {
+            OverlayEvent::VisibilityToggled(_)
+            | OverlayEvent::CyclePreset
+            | OverlayEvent::Nudge { .. } => {
                 if let Some(ctx) = egui_ctx {
                     ctx.request_repaint();
+                }
+                // Windows never repaints a hidden window, so while settings are in the tray egui
+                // would not run and the event would sit in the queue. An explicit WM_PAINT runs it.
+                let unpainted = IsWindowVisible(ui_hwnd) == 0 || IsIconic(ui_hwnd) != 0;
+                if !ui_hwnd.is_null() && unpainted {
+                    PostMessageW(ui_hwnd, WM_PAINT, 0, 0);
                 }
             }
         }
@@ -582,8 +650,8 @@ mod win32_impl {
     unsafe fn toggle_visibility(hwnd: HWND, ctx: &mut WindowContext) {
         let new_vis = {
             let Ok(mut s) = ctx.shared.lock() else { return };
-            s.visible = !s.visible;
-            s.visible
+            s.options.visible = !s.options.visible;
+            s.options.visible
         };
         apply_overlay_visuals(hwnd, ctx);
         wake_settings_window(&ctx.shared, OverlayEvent::VisibilityToggled(new_vis));
@@ -592,7 +660,7 @@ mod win32_impl {
     unsafe fn show_tray_menu(hwnd: HWND, ctx: &WindowContext) {
         let (visible, hotkey_label) = {
             let Ok(s) = ctx.shared.lock() else { return };
-            (s.visible, s.hotkey.display_string())
+            (s.options.visible, s.hotkeys.toggle.display_string())
         };
 
         let menu = CreatePopupMenu();
@@ -642,7 +710,7 @@ mod win32_impl {
             WM_APP_UPDATE => {
                 if !ptr.is_null() {
                     let ctx = &mut *ptr;
-                    apply_hotkey(hwnd, &ctx.shared);
+                    apply_hotkeys(hwnd, &ctx.shared);
                     apply_overlay_visuals(hwnd, ctx);
                 }
                 0
@@ -659,9 +727,19 @@ mod win32_impl {
                 0
             }
             WM_HOTKEY => {
-                if wparam == HOTKEY_ID as usize && !ptr.is_null() {
+                if !ptr.is_null() {
                     let ctx = &mut *ptr;
-                    toggle_visibility(hwnd, ctx);
+                    match wparam as i32 {
+                        TOGGLE_HOTKEY_ID => toggle_visibility(hwnd, ctx),
+                        CYCLE_HOTKEY_ID => {
+                            wake_settings_window(&ctx.shared, OverlayEvent::CyclePreset);
+                        }
+                        id => {
+                            if let Some(&(_, _, dx, dy)) = NUDGES.iter().find(|n| n.0 == id) {
+                                wake_settings_window(&ctx.shared, OverlayEvent::Nudge { dx, dy });
+                            }
+                        }
+                    }
                 }
                 0
             }
@@ -671,7 +749,7 @@ mod win32_impl {
                     let reinforce = ctx
                         .shared
                         .lock()
-                        .map(|s| s.visible && s.keep_on_top_reinforce)
+                        .map(|s| s.options.visible && s.options.keep_on_top_reinforce)
                         .unwrap_or(false);
                     // Re-raising a window that is already on top is needless work for DWM mid-game.
                     if reinforce && is_covered(hwnd) {
@@ -721,7 +799,7 @@ mod win32_impl {
             }
             WM_DESTROY => {
                 KillTimer(hwnd, TOPMOST_TIMER_ID);
-                let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+                unregister_hotkeys(hwnd);
                 if !ptr.is_null() {
                     let mut ctx = Box::from_raw(ptr);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -798,7 +876,7 @@ mod win32_impl {
                 tray_added: false,
             });
 
-            apply_hotkey(hwnd, &ctx.shared);
+            apply_hotkeys(hwnd, &ctx.shared);
             apply_overlay_visuals(hwnd, &mut ctx);
 
             let ctx_ptr = Box::into_raw(ctx);

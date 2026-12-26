@@ -1,10 +1,11 @@
 use crate::history::History;
 use crate::model::{
     builtin_presets, format_hex_color, parse_hex_color, AppConfig, CrosshairShape,
-    CrosshairStyle, DotShape, HotkeyConfig, HOTKEY_CHOICES, MAX_LAYERS,
+    CrosshairStyle, DotShape, HotkeyConfig, NudgeConfig, vk_code_label, HOTKEY_CHOICES, MAX_LAYERS,
+    MAX_OFFSET,
 };
 use crate::monitors::{enumerate_monitors, resolve_monitor, MonitorInfo};
-use crate::overlay::{OverlayEvent, OverlayHandle};
+use crate::overlay::{Hotkeys, OverlayEvent, OverlayHandle, OverlayOptions};
 use crate::renderer::{render_crosshair, CustomImageCache, RenderedCrosshair};
 use crate::{share, storage};
 use eframe::egui::{
@@ -76,6 +77,8 @@ pub struct CrosshairApp {
     color_hex_input: String,
     outline_hex_input: String,
     draft_hotkey: HotkeyConfig,
+    draft_cycle_hotkey: HotkeyConfig,
+    draft_nudge: NudgeConfig,
     status_message: Option<(String, Instant)>,
     dirty_since: Option<Instant>,
     force_quit: bool,
@@ -95,6 +98,8 @@ impl CrosshairApp {
         config.infer_active_preset_if_unset();
 
         let draft_hotkey = config.hotkey.clone();
+        let draft_cycle_hotkey = config.cycle_hotkey.clone();
+        let draft_nudge = config.nudge.clone();
         let color_hex_input = format_hex_color(config.style.layers[0].color, true);
         let outline_hex_input = format_hex_color(config.style.layers[0].outline_color, true);
         Self {
@@ -116,6 +121,8 @@ impl CrosshairApp {
             color_hex_input,
             outline_hex_input,
             draft_hotkey,
+            draft_cycle_hotkey,
+            draft_nudge,
             status_message: None,
             dirty_since: None,
             force_quit: false,
@@ -168,12 +175,9 @@ impl CrosshairApp {
             self.preview_dirty = true;
         }
         let center = self.current_center();
-        self.overlay.update_visuals(
-            self.config.overlay_enabled,
-            center,
-            &self.rendered,
-            self.config.keep_on_top_reinforce,
-        );
+        let options = OverlayOptions::from(&self.config);
+        self.overlay
+            .update_visuals(options, center, &self.rendered);
         self.dirty_since = Some(Instant::now());
     }
 
@@ -205,8 +209,23 @@ impl CrosshairApp {
     }
 
     fn handle_overlay_events(&mut self, ctx: &egui::Context) {
-        for ev in self.overlay.drain_events() {
+        let events = self.overlay.drain_events();
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
             match ev {
+                OverlayEvent::CyclePreset => {
+                    if let Some(name) = self.config.cycle_preset() {
+                        self.sync_inputs_from_style();
+                        self.sync_overlay(true);
+                        self.set_status(format!("Loaded preset \"{name}\""));
+                    }
+                }
+                OverlayEvent::Nudge { dx, dy } => {
+                    self.config.nudge_offset(dx, dy);
+                    self.sync_overlay(false);
+                }
                 OverlayEvent::VisibilityToggled(vis) => {
                     self.config.overlay_enabled = vis;
                     self.dirty_since = Some(Instant::now());
@@ -215,6 +234,8 @@ impl CrosshairApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    // Frames painted while hidden leave the window blank until it is redrawn
+                    ctx.request_repaint();
                 }
                 OverlayEvent::QuitRequested => {
                     self.force_quit = true;
@@ -223,6 +244,11 @@ impl CrosshairApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+        }
+
+        // While hidden in the tray there may be no later frame for the autosave debounce.
+        if self.dirty_since.take().is_some() {
+            let _ = storage::save_config(&self.config);
         }
     }
 
@@ -472,7 +498,7 @@ impl CrosshairApp {
                     offset_changed |= ui
                         .add(
                             egui::DragValue::new(&mut self.config.offset_x)
-                                .range(-2000..=2000)
+                                .range(-MAX_OFFSET..=MAX_OFFSET)
                                 .speed(1.0),
                         )
                         .changed();
@@ -481,26 +507,16 @@ impl CrosshairApp {
                     offset_changed |= ui
                         .add(
                             egui::DragValue::new(&mut self.config.offset_y)
-                                .range(-2000..=2000)
+                                .range(-MAX_OFFSET..=MAX_OFFSET)
                                 .speed(1.0),
                         )
                         .changed();
                     ui.add_space(6.0);
-                    if ui.small_button("<").clicked() {
-                        self.config.offset_x -= 1;
-                        offset_changed = true;
-                    }
-                    if ui.small_button(">").clicked() {
-                        self.config.offset_x += 1;
-                        offset_changed = true;
-                    }
-                    if ui.small_button("^").clicked() {
-                        self.config.offset_y -= 1;
-                        offset_changed = true;
-                    }
-                    if ui.small_button("v").clicked() {
-                        self.config.offset_y += 1;
-                        offset_changed = true;
+                    for (label, dx, dy) in [("<", -1, 0), (">", 1, 0), ("^", 0, -1), ("v", 0, 1)] {
+                        if ui.small_button(label).clicked() {
+                            self.config.nudge_offset(dx, dy);
+                            offset_changed = true;
+                        }
                     }
                 });
                 if offset_changed {
@@ -1563,56 +1579,79 @@ impl CrosshairApp {
     }
 
     fn ui_settings_tab(&mut self, ui: &mut egui::Ui) {
-        section_header(ui, "Global Toggle Hotkey");
+        section_header(ui, "Global Hotkeys");
         ui.label(
-            RichText::new("Press this shortcut from anywhere (even inside games) to show or hide the crosshair.")
+            RichText::new("These work from anywhere, even inside games.")
                 .small()
                 .color(MUTED_TEXT),
         );
         ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.draft_hotkey.ctrl, "Ctrl");
-            ui.checkbox(&mut self.draft_hotkey.alt, "Alt");
-            ui.checkbox(&mut self.draft_hotkey.shift, "Shift");
+        egui::Grid::new("hotkey_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Show / hide");
+                hotkey_editor(ui, "toggle_hotkey", &mut self.draft_hotkey);
+                ui.end_row();
 
-            let current_key_label = HOTKEY_CHOICES
-                .iter()
-                .find(|(vk, _)| *vk == self.draft_hotkey.vk_code)
-                .map(|(_, l)| *l)
-                .unwrap_or("X");
+                ui.label("Next saved preset");
+                hotkey_editor(ui, "cycle_hotkey", &mut self.draft_cycle_hotkey);
+                ui.end_row();
 
-            egui::ComboBox::from_id_salt("hotkey_vk_combo")
-                .selected_text(current_key_label)
-                .width(90.0)
-                .show_ui(ui, |ui| {
-                    for &(vk, label) in HOTKEY_CHOICES {
-                        ui.selectable_value(&mut self.draft_hotkey.vk_code, vk, label);
-                    }
+                ui.label("Move 1 px");
+                ui.horizontal(|ui| {
+                    let nudge = &mut self.draft_nudge;
+                    ui.checkbox(&mut nudge.enabled, "On");
+                    ui.add_enabled_ui(nudge.enabled, |ui| {
+                        ui.checkbox(&mut nudge.ctrl, "Ctrl");
+                        ui.checkbox(&mut nudge.alt, "Alt");
+                        ui.checkbox(&mut nudge.shift, "Shift");
+                        ui.label("+ Arrow keys");
+                    });
                 });
-
-            if ui.button("Apply Hotkey").clicked() {
-                self.config.hotkey = self.draft_hotkey.clone();
-                self.overlay.update_hotkey(self.config.hotkey.clone());
-                let _ = storage::save_config(&self.config);
-                self.set_status(format!(
-                    "Updated hotkey to {}",
-                    self.config.hotkey.display_string()
-                ));
-            }
-        });
+                ui.end_row();
+            });
 
         ui.add_space(6.0);
-        if let Some(err) = self.overlay.hotkey_error() {
-            ui.label(RichText::new(err).color(Color32::from_rgb(255, 110, 110)));
-        } else {
+        let modified = self.draft_hotkey != self.config.hotkey
+            || self.draft_cycle_hotkey != self.config.cycle_hotkey
+            || self.draft_nudge != self.config.nudge;
+        if ui
+            .add_enabled(
+                modified && self.draft_nudge.is_valid(),
+                egui::Button::new("Apply Hotkeys"),
+            )
+            .clicked()
+        {
+            self.config.hotkey = self.draft_hotkey.clone();
+            self.config.cycle_hotkey = self.draft_cycle_hotkey.clone();
+            self.config.nudge = self.draft_nudge.clone();
+            self.overlay.update_hotkeys(Hotkeys::from(&self.config));
+            let _ = storage::save_config(&self.config);
+            self.set_status("Updated hotkeys");
+        }
+
+        ui.add_space(6.0);
+        let mut errors = self.overlay.hotkey_errors();
+        if !self.draft_nudge.is_valid() {
+            errors.push("Moving with the arrow keys needs at least one of Ctrl, Alt or Shift".into());
+        }
+        if errors.is_empty() {
+            let mut active = vec![
+                self.config.hotkey.display_string(),
+                self.config.cycle_hotkey.display_string(),
+            ];
+            if self.config.nudge.enabled {
+                active.push(self.config.nudge.display_string());
+            }
             ui.label(
-                RichText::new(format!(
-                    "Active global shortcut: {}",
-                    self.config.hotkey.display_string()
-                ))
-                .color(Color32::from_rgb(95, 235, 195)),
+                RichText::new(format!("Active: {}", active.join(", ")))
+                    .color(Color32::from_rgb(95, 235, 195)),
             );
+        }
+        for err in errors {
+            ui.label(RichText::new(err).color(Color32::from_rgb(255, 110, 110)));
         }
 
         ui.add_space(16.0);
@@ -1759,6 +1798,22 @@ fn rotation_row(ui: &mut egui::Ui, degrees: &mut f32) -> bool {
     });
     ui.end_row();
     changed
+}
+
+fn hotkey_editor(ui: &mut egui::Ui, id: &str, hotkey: &mut HotkeyConfig) {
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut hotkey.ctrl, "Ctrl");
+        ui.checkbox(&mut hotkey.alt, "Alt");
+        ui.checkbox(&mut hotkey.shift, "Shift");
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(vk_code_label(hotkey.vk_code))
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                for &(vk, label) in HOTKEY_CHOICES {
+                    ui.selectable_value(&mut hotkey.vk_code, vk, label);
+                }
+            });
+    });
 }
 
 fn section_header(ui: &mut egui::Ui, text: &str) {

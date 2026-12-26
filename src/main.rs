@@ -12,7 +12,7 @@ mod storage;
 use app::CrosshairApp;
 use eframe::egui;
 use monitors::{enable_per_monitor_dpi_awareness, enumerate_monitors, resolve_monitor};
-use overlay::OverlayHandle;
+use overlay::{Hotkeys, OverlayHandle, OverlayOptions};
 use renderer::{render_app_icon, render_crosshair, CustomImageCache};
 use std::sync::Arc;
 
@@ -41,11 +41,10 @@ fn main() -> eframe::Result<()> {
     let initial_rendered = render_crosshair(&config.style, &mut image_cache);
 
     let overlay = OverlayHandle::spawn(
-        config.overlay_enabled,
+        OverlayOptions::from(&config),
         initial_center,
         &initial_rendered,
-        config.hotkey.clone(),
-        config.keep_on_top_reinforce,
+        Hotkeys::from(&config),
     );
 
     let (icon_w, icon_h, icon_rgba) = image::load_from_memory(include_bytes!("../assets/icon.ico"))

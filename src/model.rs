@@ -214,19 +214,56 @@ impl Default for HotkeyConfig {
 
 impl HotkeyConfig {
     pub fn display_string(&self) -> String {
-        let mut parts = Vec::new();
-        if self.ctrl {
-            parts.push("Ctrl");
+        let key = vk_code_label(self.vk_code);
+        format!("{}{key}", modifier_prefix(self.ctrl, self.alt, self.shift))
+    }
+}
+
+fn modifier_prefix(ctrl: bool, alt: bool, shift: bool) -> String {
+    [(ctrl, "Ctrl+"), (alt, "Alt+"), (shift, "Shift+")]
+        .into_iter()
+        .filter(|(held, _)| *held)
+        .map(|(_, label)| label)
+        .collect()
+}
+
+/// Modifiers that, held with the arrow keys, move the crosshair 1 px at a time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NudgeConfig {
+    pub enabled: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl Default for NudgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ctrl: true,
+            alt: true,
+            shift: true,
         }
-        if self.alt {
-            parts.push("Alt");
+    }
+}
+
+impl NudgeConfig {
+    /// Without a modifier the arrow keys would stop working in every other app.
+    pub fn is_valid(&self) -> bool {
+        !self.enabled || self.ctrl || self.alt || self.shift
+    }
+
+    pub fn hotkey(&self, vk_code: u32) -> HotkeyConfig {
+        HotkeyConfig {
+            ctrl: self.ctrl,
+            alt: self.alt,
+            shift: self.shift,
+            vk_code,
         }
-        if self.shift {
-            parts.push("Shift");
-        }
-        let key_name = vk_code_label(self.vk_code);
-        parts.push(key_name);
-        parts.join("+")
+    }
+
+    pub fn display_string(&self) -> String {
+        format!("{}Arrows", modifier_prefix(self.ctrl, self.alt, self.shift))
     }
 }
 
@@ -260,8 +297,11 @@ pub const HOTKEY_CHOICES: &[(u32, &str)] = &[
 ];
 
 pub fn vk_code_label(vk: u32) -> &'static str {
+    const ARROWS: [(u32, &str); 4] =
+        [(0x25, "Left"), (0x26, "Up"), (0x27, "Right"), (0x28, "Down")];
     HOTKEY_CHOICES
         .iter()
+        .chain(&ARROWS)
         .find(|(code, _)| *code == vk)
         .map(|(_, label)| *label)
         .unwrap_or("Key")
@@ -285,6 +325,8 @@ pub struct AppConfig {
     pub offset_y: i32,
     pub style: Crosshair,
     pub hotkey: HotkeyConfig,
+    pub cycle_hotkey: HotkeyConfig,
+    pub nudge: NudgeConfig,
     pub minimize_to_tray_on_close: bool,
     pub keep_on_top_reinforce: bool,
     pub custom_presets: Vec<Preset>,
@@ -300,6 +342,11 @@ impl Default for AppConfig {
             offset_y: 0,
             style: Crosshair::default(),
             hotkey: HotkeyConfig::default(),
+            cycle_hotkey: HotkeyConfig {
+                vk_code: b'C' as u32,
+                ..HotkeyConfig::default()
+            },
+            nudge: NudgeConfig::default(),
             minimize_to_tray_on_close: true,
             keep_on_top_reinforce: true,
             custom_presets: Vec::new(),
@@ -307,6 +354,8 @@ impl Default for AppConfig {
         }
     }
 }
+
+pub const MAX_OFFSET: i32 = 2000;
 
 impl AppConfig {
     pub fn active_preset_index(&self) -> Option<usize> {
@@ -346,6 +395,20 @@ impl AppConfig {
         self.style = preset.style.clone();
         self.active_preset = Some(name.clone());
         Some(name)
+    }
+
+    /// Loads the preset after the active one, wrapping around.
+    pub fn cycle_preset(&mut self) -> Option<String> {
+        let count = self.custom_presets.len();
+        let next = self
+            .active_preset_index()
+            .map_or(0, |idx| (idx + 1) % count);
+        self.apply_custom_preset(next)
+    }
+
+    pub fn nudge_offset(&mut self, dx: i32, dy: i32) {
+        self.offset_x = (self.offset_x + dx).clamp(-MAX_OFFSET, MAX_OFFSET);
+        self.offset_y = (self.offset_y + dy).clamp(-MAX_OFFSET, MAX_OFFSET);
     }
 
     pub fn save_current_to_preset(&mut self, index: usize) -> Option<String> {
@@ -704,6 +767,7 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str(&json).expect("old config loads");
 
         assert_eq!(cfg.offset_x, 5);
+        assert_eq!(cfg.cycle_hotkey.display_string(), "Ctrl+Alt+C");
         let layers = &cfg.style.layers;
         assert_eq!(layers.len(), 2);
         assert_eq!(layers[0].shape, CrosshairShape::Circle);
@@ -713,4 +777,14 @@ mod tests {
         assert_eq!(layers[1].gap, 9.0);
         assert_eq!(cfg.custom_presets[0].style, cfg.style);
     }
-}
+
+    #[test]
+    fn cycling_wraps_and_handles_no_presets() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.cycle_preset(), None);
+        cfg.save_or_create_preset("A");
+        cfg.save_or_create_preset("B");
+        assert_eq!(cfg.cycle_preset().as_deref(), Some("A"));
+        assert_eq!(cfg.cycle_preset().as_deref(), Some("B"));
+    }
+}
