@@ -197,13 +197,13 @@ mod win32_impl {
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, SIZE,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
         WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
-        ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+        IntersectRect, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -217,11 +217,12 @@ mod win32_impl {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu,
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer,
+        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW,
+        GetWindowRect, IsWindowVisible, KillTimer,
         PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-        UpdateLayeredWindow, ASFW_ANY, GWLP_USERDATA, HICON, HWND_TOPMOST, ICONINFO, MF_CHECKED,
-        MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        UpdateLayeredWindow, ASFW_ANY, GWLP_USERDATA, GW_HWNDPREV, HICON, HWND_TOPMOST, ICONINFO,
+        MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
         WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
@@ -238,6 +239,7 @@ mod win32_impl {
 
     const HOTKEY_ID: i32 = 1;
     const TOPMOST_TIMER_ID: usize = 1;
+    const MAX_WINDOWS_ABOVE: usize = 512;
     const TRAY_UID: u32 = 1001;
 
     const MENU_SHOW_SETTINGS: usize = 2001;
@@ -508,6 +510,32 @@ mod win32_impl {
         );
     }
 
+    /// Whether a visible window sits above `hwnd` and overlaps it.
+    pub(super) unsafe fn is_covered(hwnd: HWND) -> bool {
+        let mut own: RECT = zeroed();
+        if GetWindowRect(hwnd, &mut own) == 0 {
+            return false;
+        }
+
+        // Windows can be reordered while we walk, so bound the loop.
+        let mut above = GetWindow(hwnd, GW_HWNDPREV);
+        for _ in 0..MAX_WINDOWS_ABOVE {
+            if above.is_null() {
+                return false;
+            }
+            let mut other: RECT = zeroed();
+            let mut overlap: RECT = zeroed();
+            if IsWindowVisible(above) != 0
+                && GetWindowRect(above, &mut other) != 0
+                && IntersectRect(&mut overlap, &own, &other) != 0
+            {
+                return true;
+            }
+            above = GetWindow(above, GW_HWNDPREV);
+        }
+        true
+    }
+
     unsafe fn wake_settings_window(shared: &Arc<Mutex<OverlayShared>>, event: OverlayEvent) {
         let egui_ctx = {
             let Ok(mut s) = shared.lock() else { return };
@@ -645,7 +673,8 @@ mod win32_impl {
                         .lock()
                         .map(|s| s.visible && s.keep_on_top_reinforce)
                         .unwrap_or(false);
-                    if reinforce {
+                    // Re-raising a window that is already on top is needless work for DWM mid-game.
+                    if reinforce && is_covered(hwnd) {
                         SetWindowPos(
                             hwnd,
                             HWND_TOPMOST,
@@ -792,7 +821,66 @@ mod win32_impl {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::win32_impl::acquire_named_mutex;
+    use super::win32_impl::{acquire_named_mutex, is_covered};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    };
+
+    unsafe fn topmost_window(x: i32) -> HWND {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            null(),
+            WS_POPUP | WS_VISIBLE,
+            x,
+            -20000,
+            20,
+            20,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        hwnd
+    }
+
+    unsafe fn raise(hwnd: HWND) {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+
+    #[test]
+    fn covered_only_by_overlapping_window_above() {
+        unsafe {
+            let overlay = topmost_window(-20000);
+            let overlapping = topmost_window(-19990);
+            raise(overlapping);
+            assert!(is_covered(overlay));
+
+            raise(overlay);
+            assert!(!is_covered(overlay));
+
+            let elsewhere = topmost_window(-19000);
+            raise(elsewhere);
+            assert!(!is_covered(overlay));
+
+            for hwnd in [overlay, overlapping, elsewhere] {
+                DestroyWindow(hwnd);
+            }
+        }
+    }
 
     #[test]
     fn named_mutex_blocks_second_instance_until_dropped() {
