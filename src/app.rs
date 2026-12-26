@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 /// Secondary text. egui's own `weak()` is too dark to read on these panels.
 const MUTED_TEXT: Color32 = Color32::from_rgb(160, 170, 185);
 
+const IMAGE_EXTENSIONS: &[&str] = &["png", "webp", "jpg", "jpeg", "bmp", "ico"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Designer,
@@ -29,6 +31,7 @@ enum PreviewBg {
     MidGrid,
     SkyBright,
     Light,
+    Screenshot,
 }
 
 impl PreviewBg {
@@ -38,6 +41,7 @@ impl PreviewBg {
             PreviewBg::MidGrid => "Grid",
             PreviewBg::SkyBright => "Sky",
             PreviewBg::Light => "Light",
+            PreviewBg::Screenshot => "Screenshot",
         }
     }
 }
@@ -64,6 +68,7 @@ pub struct CrosshairApp {
     active_tab: ActiveTab,
     preview_bg: PreviewBg,
     preview_zoom_2x: bool,
+    screenshot: Option<TextureHandle>,
     history: History,
     active_layer: usize,
     share_code_input: String,
@@ -104,6 +109,7 @@ impl CrosshairApp {
             active_tab: ActiveTab::Designer,
             preview_bg: PreviewBg::MidGrid,
             preview_zoom_2x: true,
+            screenshot: None,
             active_layer: 0,
             share_code_input: String::new(),
             new_preset_name: String::new(),
@@ -367,6 +373,7 @@ impl CrosshairApp {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     ui.label(RichText::new("BG:").color(MUTED_TEXT));
                     for bg in [
                         PreviewBg::Dark,
@@ -376,6 +383,21 @@ impl CrosshairApp {
                     ] {
                         let selected = self.preview_bg == bg;
                         if ui.selectable_label(selected, bg.label()).clicked() {
+                            self.preview_bg = bg;
+                        }
+                    }
+                    let bg = PreviewBg::Screenshot;
+                    if ui
+                        .selectable_label(self.preview_bg == bg, bg.label())
+                        .on_hover_text(
+                            "Test contrast on a full-screen game capture. Click again to pick another.",
+                        )
+                        .clicked()
+                    {
+                        if self.screenshot.is_none() || self.preview_bg == bg {
+                            self.pick_screenshot(ctx);
+                        }
+                        if self.screenshot.is_some() {
                             self.preview_bg = bg;
                         }
                     }
@@ -495,9 +517,51 @@ impl CrosshairApp {
             });
     }
 
+    fn pick_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", IMAGE_EXTENSIONS)
+            .pick_file()
+        else {
+            return;
+        };
+        let image = match image::open(&path) {
+            Ok(image) => image.to_rgba8(),
+            Err(e) => {
+                self.set_status(format!("Failed to load screenshot: {e}"));
+                return;
+            }
+        };
+        let size = [image.width() as usize, image.height() as usize];
+        let max_side = ctx.input(|i| i.max_texture_side);
+        if size[0].max(size[1]) > max_side {
+            self.set_status(format!("Screenshot is larger than {max_side} px"));
+            return;
+        }
+        let pixels = ColorImage::from_rgba_unmultiplied(size, &image);
+        self.screenshot =
+            Some(ctx.load_texture("preview_screenshot", pixels, TextureOptions::NEAREST));
+    }
+
+    /// Shows the part of the screenshot the crosshair would cover, at the crosshair's own zoom.
+    fn paint_screenshot(&self, ui: &egui::Ui, rect: Rect) {
+        let Some(tex) = &self.screenshot else { return };
+        let zoom = if self.preview_zoom_2x { 2.0 } else { 1.0 };
+        let size = tex.size_vec2();
+        let offset = Vec2::new(self.config.offset_x as f32, self.config.offset_y as f32);
+        let uv = Rect::from_center_size(
+            Pos2::new(0.5, 0.5) + offset / size,
+            rect.size() / zoom / size,
+        );
+        egui::Image::from_texture(tex)
+            .uv(uv)
+            .corner_radius(CornerRadius::same(8))
+            .paint_at(ui, rect);
+    }
+
     fn paint_preview_background(&self, ui: &egui::Ui, rect: Rect) {
         let painter = ui.painter();
         match self.preview_bg {
+            PreviewBg::Screenshot => self.paint_screenshot(ui, rect),
             PreviewBg::Dark => {
                 painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(16, 18, 22));
             }
@@ -932,7 +996,7 @@ impl CrosshairApp {
             ui.horizontal(|ui| {
                 if ui.button("Browse Image...").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Images", &["png", "webp", "jpg", "jpeg", "bmp", "ico"])
+                        .add_filter("Images", IMAGE_EXTENSIONS)
                         .pick_file()
                     {
                         self.config.style.layers[layer].custom_image_path = Some(path.to_string_lossy().into_owned());
