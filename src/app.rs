@@ -1,3 +1,4 @@
+use crate::history::History;
 use crate::model::{
     builtin_presets, format_hex_color, parse_hex_color, AppConfig, CrosshairShape,
     CrosshairStyle, DotShape, HotkeyConfig, HOTKEY_CHOICES, MAX_LAYERS,
@@ -63,6 +64,7 @@ pub struct CrosshairApp {
     active_tab: ActiveTab,
     preview_bg: PreviewBg,
     preview_zoom_2x: bool,
+    history: History,
     active_layer: usize,
     new_preset_name: String,
     color_hex_input: String,
@@ -90,6 +92,7 @@ impl CrosshairApp {
         let color_hex_input = format_hex_color(config.style.layers[0].color, true);
         let outline_hex_input = format_hex_color(config.style.layers[0].outline_color, true);
         Self {
+            history: History::new(&config),
             config,
             monitors,
             overlay,
@@ -117,6 +120,31 @@ impl CrosshairApp {
         let layer = &self.config.style.layers[self.active_layer];
         self.color_hex_input = format_hex_color(layer.color, true);
         self.outline_hex_input = format_hex_color(layer.outline_color, true);
+    }
+
+    fn undo_or_redo(&mut self, step: fn(&mut History, &mut AppConfig) -> bool) {
+        if step(&mut self.history, &mut self.config) {
+            self.sync_inputs_from_style();
+            self.sync_overlay(true);
+        }
+    }
+
+    fn handle_undo_shortcuts(&mut self, ctx: &egui::Context) {
+        // Text fields have their own Ctrl+Z
+        let editing_text = ctx
+            .memory(|m| m.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        if editing_text {
+            return;
+        }
+        let ctrl = egui::Modifiers::CTRL;
+        let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+        // Ctrl+Z also matches while Shift is held, so the redo shortcut must be checked first.
+        if pressed(ctrl | egui::Modifiers::SHIFT, egui::Key::Z) || pressed(ctrl, egui::Key::Y) {
+            self.undo_or_redo(History::redo);
+        } else if pressed(ctrl, egui::Key::Z) {
+            self.undo_or_redo(History::undo);
+        }
     }
 
     fn current_center(&self) -> (i32, i32) {
@@ -788,7 +816,28 @@ impl CrosshairApp {
     }
 
     fn ui_layers(&mut self, ui: &mut egui::Ui) {
-        section_header(ui, "Layers");
+        ui.horizontal(|ui| {
+            section_header(ui, "Layers");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let redo = egui::Button::new("Redo").small();
+                if ui
+                    .add_enabled(self.history.can_redo(), redo)
+                    .on_hover_text("Ctrl+Shift+Z or Ctrl+Y")
+                    .clicked()
+                {
+                    self.undo_or_redo(History::redo);
+                }
+                let undo = egui::Button::new("Undo").small();
+                if ui
+                    .add_enabled(self.history.can_undo(), undo)
+                    .on_hover_text("Ctrl+Z")
+                    .clicked()
+                {
+                    self.undo_or_redo(History::undo);
+                }
+            });
+        });
+
         let selected = self.active_layer;
         let mut select = None;
         ui.horizontal_wrapped(|ui| {
@@ -1508,10 +1557,16 @@ impl eframe::App for CrosshairApp {
             }
         }
 
+        self.handle_undo_shortcuts(ctx);
         self.flush_autosave();
         self.ui_top_bar(ctx);
         self.ui_left_panel(ctx);
         self.ui_central_panel(ctx);
+
+        // Waiting for the mouse button makes a whole slider drag one undo step
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.history.commit(&self.config);
+        }
 
         // Keep periodic gentle check while autosave debounce is pending
         if self.dirty_since.is_some() {
