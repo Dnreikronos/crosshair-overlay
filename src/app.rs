@@ -12,6 +12,9 @@ use eframe::egui::{
 };
 use std::time::{Duration, Instant};
 
+/// Secondary text. egui's own `weak()` is too dark to read on these panels.
+const MUTED_TEXT: Color32 = Color32::from_rgb(160, 170, 185);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Designer,
@@ -329,7 +332,7 @@ impl CrosshairApp {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("BG:").small().weak());
+                    ui.label(RichText::new("BG:").color(MUTED_TEXT));
                     for bg in [
                         PreviewBg::Dark,
                         PreviewBg::MidGrid,
@@ -452,7 +455,7 @@ impl CrosshairApp {
                 ui.label(
                     RichText::new(format!("Overlay center: ({cx}, {cy})"))
                         .small()
-                        .weak(),
+                        .color(MUTED_TEXT),
                 );
             });
     }
@@ -673,7 +676,7 @@ impl CrosshairApp {
                 ui.horizontal(|ui| {
                     if let Some(idx) = active_idx {
                         let preset_name = self.config.custom_presets[idx].name.clone();
-                        ui.label(RichText::new("Preset:").small().weak());
+                        ui.label(RichText::new("Preset:").color(MUTED_TEXT));
                         ui.label(RichText::new(&preset_name).strong());
 
                         if modified {
@@ -733,8 +736,8 @@ impl CrosshairApp {
                             }
                         });
                     } else if !self.config.custom_presets.is_empty() {
-                        ui.label(RichText::new("Preset:").small().weak());
-                        ui.label(RichText::new("Unsaved / Custom").weak());
+                        ui.label(RichText::new("Preset:").color(MUTED_TEXT));
+                        ui.label(RichText::new("Unsaved / Custom").color(MUTED_TEXT));
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let mut save_to_idx: Option<usize> = None;
@@ -766,8 +769,8 @@ impl CrosshairApp {
                             }
                         });
                     } else {
-                        ui.label(RichText::new("Preset:").small().weak());
-                        ui.label(RichText::new("None saved yet").weak());
+                        ui.label(RichText::new("Preset:").color(MUTED_TEXT));
+                        ui.label(RichText::new("None saved yet").color(MUTED_TEXT));
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.small_button("Save as Preset...").clicked() {
@@ -834,12 +837,12 @@ impl CrosshairApp {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.clone());
-                ui.label(RichText::new(format!("File: {display}")).small().weak());
+                ui.label(RichText::new(format!("File: {display}")).small().color(MUTED_TEXT));
             } else {
                 ui.label(
                     RichText::new("Pick any transparent PNG crosshair image from your PC.")
                         .small()
-                        .weak(),
+                        .color(MUTED_TEXT),
                 );
             }
 
@@ -1227,7 +1230,7 @@ impl CrosshairApp {
         if self.config.custom_presets.is_empty() {
             ui.label(
                 RichText::new("No custom presets yet. Customize your crosshair and save it above.")
-                    .weak(),
+                    .color(MUTED_TEXT),
             );
         } else {
             let active_idx = self.config.active_preset_index();
@@ -1259,7 +1262,7 @@ impl CrosshairApp {
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                             ui.painter().rect_filled(r, CornerRadius::same(3), sw);
                             ui.label(RichText::new(&preset.name).strong());
-                            ui.label(RichText::new(preset.style.shape.label()).small().weak());
+                            ui.label(RichText::new(preset.style.shape.label()).small().color(MUTED_TEXT));
 
                             if is_active {
                                 let (badge_text, badge_color) = if differs {
@@ -1349,7 +1352,7 @@ impl CrosshairApp {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                         ui.painter().rect_filled(r, CornerRadius::same(3), sw);
                         ui.label(RichText::new(&preset.name).strong());
-                        ui.label(RichText::new(preset.style.shape.label()).small().weak());
+                        ui.label(RichText::new(preset.style.shape.label()).small().color(MUTED_TEXT));
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.small_button("Apply").clicked() {
@@ -1371,7 +1374,7 @@ impl CrosshairApp {
         ui.label(
             RichText::new("Press this shortcut from anywhere (even inside games) to show or hide the crosshair.")
                 .small()
-                .weak(),
+                .color(MUTED_TEXT),
         );
         ui.add_space(8.0);
 
@@ -1455,7 +1458,7 @@ impl CrosshairApp {
             ui.label(
                 RichText::new(format!("Config file: {}", path.display()))
                     .small()
-                    .weak(),
+                    .color(MUTED_TEXT),
             );
         }
     }
