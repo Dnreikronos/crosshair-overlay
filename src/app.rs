@@ -6,7 +6,7 @@ use crate::model::{
 use crate::monitors::{enumerate_monitors, resolve_monitor, MonitorInfo};
 use crate::overlay::{OverlayEvent, OverlayHandle};
 use crate::renderer::{render_crosshair, CustomImageCache, RenderedCrosshair};
-use crate::storage;
+use crate::{share, storage};
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense,
     Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
@@ -66,6 +66,7 @@ pub struct CrosshairApp {
     preview_zoom_2x: bool,
     history: History,
     active_layer: usize,
+    share_code_input: String,
     new_preset_name: String,
     color_hex_input: String,
     outline_hex_input: String,
@@ -104,6 +105,7 @@ impl CrosshairApp {
             preview_bg: PreviewBg::MidGrid,
             preview_zoom_2x: true,
             active_layer: 0,
+            share_code_input: String::new(),
             new_preset_name: String::new(),
             color_hex_input,
             outline_hex_input,
@@ -1281,6 +1283,52 @@ impl CrosshairApp {
         }
     }
 
+    fn ui_share_code(&mut self, ui: &mut egui::Ui) {
+        section_header(ui, "Share Code");
+        ui.horizontal(|ui| {
+            let code = share::encode(&self.config.style);
+            if ui
+                .add_enabled(code.is_some(), egui::Button::new("Copy Current"))
+                .on_disabled_hover_text("Custom images can't be shared as a code")
+                .clicked()
+            {
+                if let Some(code) = code {
+                    ui.ctx().copy_text(code);
+                    let layers = &self.config.style.layers;
+                    let has_image = layers.iter().any(|l| l.shape == CrosshairShape::CustomImage);
+                    self.set_status(if has_image {
+                        "Copied without the image layers"
+                    } else {
+                        "Copied share code"
+                    });
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.share_code_input)
+                    .hint_text("Paste a code (XH1-...)")
+                    .desired_width(240.0),
+            );
+            let has_input = !self.share_code_input.trim().is_empty();
+            if ui
+                .add_enabled(has_input, egui::Button::new("Load"))
+                .clicked()
+            {
+                if let Some(style) = share::decode(&self.share_code_input) {
+                    self.config.style = style;
+                    self.config.active_preset = None;
+                    self.share_code_input.clear();
+                    self.sync_inputs_from_style();
+                    self.sync_overlay(true);
+                    self.set_status("Loaded shared crosshair");
+                } else {
+                    self.set_status("That share code is not valid");
+                }
+            }
+        });
+    }
+
     fn ui_presets_tab(&mut self, ui: &mut egui::Ui) {
         section_header(ui, "Save Current Crosshair as Preset");
         ui.horizontal(|ui| {
@@ -1310,6 +1358,9 @@ impl CrosshairApp {
                 }
             }
         });
+
+        ui.add_space(14.0);
+        self.ui_share_code(ui);
 
         ui.add_space(14.0);
         section_header(ui, "My Saved Presets");

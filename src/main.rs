@@ -6,6 +6,7 @@ mod model;
 mod monitors;
 mod overlay;
 mod renderer;
+mod share;
 mod storage;
 
 use app::CrosshairApp;
