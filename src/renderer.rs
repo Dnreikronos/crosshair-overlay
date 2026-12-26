@@ -1,6 +1,7 @@
-use crate::model::{CrosshairShape, CrosshairStyle, DotShape};
+use crate::model::{Crosshair, CrosshairShape, CrosshairStyle, DotShape};
 use image::imageops::FilterType;
 use image::RgbaImage;
+use std::collections::HashMap;
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect,
     Stroke, Transform,
@@ -18,38 +19,28 @@ pub struct RenderedCrosshair {
     pub rgba_straight: Vec<u8>,
 }
 
+/// Images already read from disk, keyed by path. Failures are kept so they are not retried on
+/// every render.
 #[derive(Default)]
 pub struct CustomImageCache {
-    cached_path: Option<String>,
-    cached_image: Option<RgbaImage>,
-    pub last_error: Option<String>,
+    images: HashMap<String, Result<RgbaImage, String>>,
 }
 
 impl CustomImageCache {
-    pub fn get_or_load(&mut self, path: Option<&str>) -> Option<&RgbaImage> {
-        let Some(p) = path else {
-            self.cached_path = None;
-            self.cached_image = None;
-            self.last_error = None;
-            return None;
-        };
+    fn get_or_load(&mut self, path: &str) -> Option<&RgbaImage> {
+        self.images
+            .entry(path.to_string())
+            .or_insert_with(|| {
+                image::open(path)
+                    .map(|img| img.to_rgba8())
+                    .map_err(|e| format!("Failed to load image: {e}"))
+            })
+            .as_ref()
+            .ok()
+    }
 
-        if self.cached_path.as_deref() == Some(p) {
-            return self.cached_image.as_ref();
-        }
-
-        self.cached_path = Some(p.to_string());
-        match image::open(p) {
-            Ok(img) => {
-                self.cached_image = Some(img.to_rgba8());
-                self.last_error = None;
-            }
-            Err(e) => {
-                self.cached_image = None;
-                self.last_error = Some(format!("Failed to load image: {e}"));
-            }
-        }
-        self.cached_image.as_ref()
+    pub fn error_for(&self, path: &str) -> Option<&str> {
+        self.images.get(path)?.as_ref().err().map(String::as_str)
     }
 }
 
@@ -325,10 +316,6 @@ fn draw_vector_pass(
         CrosshairShape::Circle => {
             draw_circle(pixmap, cx, cy, style, paint, outline_expand, transform);
         }
-        CrosshairShape::CrossCircle => {
-            draw_circle(pixmap, cx, cy, style, paint, outline_expand, transform);
-            draw_cross_arms(pixmap, cx, cy, style, true, paint, outline_expand, transform);
-        }
         CrosshairShape::Diagonal => {
             draw_diagonal_arms(pixmap, cx, cy, style, paint, outline_expand, transform);
         }
@@ -356,7 +343,11 @@ fn draw_custom_image(
     style: &CrosshairStyle,
     image_cache: &mut CustomImageCache,
 ) {
-    let Some(src) = image_cache.get_or_load(style.custom_image_path.as_deref()) else {
+    let image = style
+        .custom_image_path
+        .as_deref()
+        .and_then(|path| image_cache.get_or_load(path));
+    let Some(src) = image else {
         // Fallback subtle placeholder cross if no image is selected yet
         let placeholder_paint = make_paint([180, 180, 180, 160], style.opacity);
         let fallback_style = CrosshairStyle {
@@ -432,156 +423,127 @@ fn make_mask_paint() -> Paint<'static> {
     paint
 }
 
-fn composite_vector_crosshair(
-    size: u32,
-    cx: f32,
-    cy: f32,
-    style: &CrosshairStyle,
-) -> (Vec<u8>, Vec<u8>) {
-    let transform = Transform::from_rotate_at(style.rotation_deg, cx, cy);
-    let mask_paint = make_mask_paint();
+/// Coverage of a vector layer at full opacity, so overlapping primitives within the layer
+/// (e.g. cross arms + center dot) never double-blend.
+fn vector_mask(style: &CrosshairStyle, center: f32, outline_expand: f32) -> Pixmap {
+    let mut mask = Pixmap::new(CANVAS_SIZE, CANVAS_SIZE).expect("valid pixmap size");
+    draw_vector_pass(
+        &mut mask,
+        center,
+        center,
+        style,
+        &make_mask_paint(),
+        outline_expand,
+        Transform::from_rotate_at(style.rotation_deg, center, center),
+    );
+    mask
+}
 
-    // Render main shape coverage at full opacity so overlapping primitives
-    // (e.g. CrossCircle arms, Cross + center dot) never double-blend.
-    let mut main_mask = Pixmap::new(size, size).expect("valid pixmap size");
-    draw_vector_pass(&mut main_mask, cx, cy, style, &mask_paint, 0.0, transform);
+/// Premultiplied RGBA in 0..=1.
+type Premul = [f32; 4];
 
-    // Render expanded outline coverage at full opacity only when enabled.
-    let outline_mask = if style.outline_enabled && style.outline_thickness > 0.05 {
-        let mut mask = Pixmap::new(size, size).expect("valid pixmap size");
-        draw_vector_pass(
-            &mut mask,
-            cx,
-            cy,
-            style,
-            &mask_paint,
-            style.outline_thickness,
-            transform,
-        );
-        Some(mask)
-    } else {
-        None
-    };
+fn premultiply(rgba: [u8; 4], opacity: f32) -> Premul {
+    let a = (rgba[3] as f32 / 255.0) * opacity.clamp(0.0, 1.0);
+    [
+        rgba[0] as f32 / 255.0 * a,
+        rgba[1] as f32 / 255.0 * a,
+        rgba[2] as f32 / 255.0 * a,
+        a,
+    ]
+}
 
-    let opacity = style.opacity.clamp(0.0, 1.0);
-    let mr = style.color[0] as f32 / 255.0;
-    let mg = style.color[1] as f32 / 255.0;
-    let mb = style.color[2] as f32 / 255.0;
-    let ma = (style.color[3] as f32 / 255.0) * opacity;
-
-    let or = style.outline_color[0] as f32 / 255.0;
-    let og = style.outline_color[1] as f32 / 255.0;
-    let ob = style.outline_color[2] as f32 / 255.0;
-    let oa = (style.outline_color[3] as f32 / 255.0) * opacity;
-
-    let main_data = main_mask.data();
-    let outline_data = outline_mask.as_ref().map(Pixmap::data);
-    let len = main_data.len();
-    let mut bgra_premul = vec![0u8; len];
-    let mut rgba_straight = vec![0u8; len];
-
-    for i in (0..len).step_by(4) {
-        let m = main_data[i + 3] as f32 / 255.0;
-        // Keep the outline strictly outside the main shape so it never bleeds
-        // underneath translucent fills or doubles opacity inside the crosshair.
-        let o_ext = match outline_data {
-            Some(od) => ((od[i + 3] as f32 / 255.0) - m).max(0.0),
-            None => 0.0,
-        };
-
-        if m == 0.0 && o_ext == 0.0 {
-            continue;
-        }
-
-        let a_m = m * ma;
-        let a_o = o_ext * oa;
-        let a_p = (a_m + a_o).clamp(0.0, 1.0);
-        if a_p <= 0.0 {
-            continue;
-        }
-
-        let r_p = a_m * mr + a_o * or;
-        let g_p = a_m * mg + a_o * og;
-        let b_p = a_m * mb + a_o * ob;
-
-        let a_u8 = (a_p * 255.0).round().clamp(0.0, 255.0) as u8;
-        if a_u8 == 0 {
-            continue;
-        }
-
-        // Premultiplied BGRA for Win32 UpdateLayeredWindow (R,G,B <= A required)
-        let max_ch = a_u8 as f32;
-        bgra_premul[i] = (b_p * 255.0).round().clamp(0.0, max_ch) as u8;
-        bgra_premul[i + 1] = (g_p * 255.0).round().clamp(0.0, max_ch) as u8;
-        bgra_premul[i + 2] = (r_p * 255.0).round().clamp(0.0, max_ch) as u8;
-        bgra_premul[i + 3] = a_u8;
-
-        // Straight RGBA for egui preview texture
-        let inv = 255.0 / a_p;
-        rgba_straight[i] = (r_p * inv).round().clamp(0.0, 255.0) as u8;
-        rgba_straight[i + 1] = (g_p * inv).round().clamp(0.0, 255.0) as u8;
-        rgba_straight[i + 2] = (b_p * inv).round().clamp(0.0, 255.0) as u8;
-        rgba_straight[i + 3] = a_u8;
+/// Replaces `dst` with `color` where covered, instead of stacking their opacities.
+fn cover(dst: &mut Premul, color: Premul, coverage: f32) {
+    for (d, c) in dst.iter_mut().zip(color) {
+        *d = *d * (1.0 - coverage) + c * coverage;
     }
+}
 
-    (bgra_premul, rgba_straight)
+fn alpha_at(mask: &Pixmap, byte_index: usize) -> f32 {
+    mask.data()[byte_index + 3] as f32 / 255.0
 }
 
 pub fn render_crosshair(
-    style: &CrosshairStyle,
+    crosshair: &Crosshair,
     image_cache: &mut CustomImageCache,
 ) -> RenderedCrosshair {
-    let size = CANVAS_SIZE;
-    let cx = size as f32 * 0.5;
-    let cy = size as f32 * 0.5;
+    let center = CANVAS_SIZE as f32 * 0.5;
+    let len = (CANVAS_SIZE * CANVAS_SIZE * 4) as usize;
 
-    let (bgra_premul, rgba_straight) = if style.shape == CrosshairShape::CustomImage {
-        let mut pixmap = Pixmap::new(size, size).expect("valid pixmap size");
-        draw_custom_image(&mut pixmap, cx, cy, style, image_cache);
+    let mut fills: Vec<Premul> = vec![[0.0; 4]; len / 4];
+    // How much of each pixel any layer's fill covers, whatever that fill's own opacity is.
+    let mut covered = vec![0.0f32; len / 4];
 
-        let src = pixmap.data();
-        let mut bgra_premul = vec![0u8; src.len()];
-        let mut rgba_straight = vec![0u8; src.len()];
-
-        for i in (0..src.len()).step_by(4) {
-            let r_p = src[i];
-            let g_p = src[i + 1];
-            let b_p = src[i + 2];
-            let a = src[i + 3];
-
-            // Premultiplied BGRA for Win32 UpdateLayeredWindow
-            bgra_premul[i] = b_p;
-            bgra_premul[i + 1] = g_p;
-            bgra_premul[i + 2] = r_p;
-            bgra_premul[i + 3] = a;
-
-            // Straight RGBA for egui texture
-            if a == 0 {
-                rgba_straight[i] = 0;
-                rgba_straight[i + 1] = 0;
-                rgba_straight[i + 2] = 0;
-                rgba_straight[i + 3] = 0;
-            } else if a == 255 {
-                rgba_straight[i] = r_p;
-                rgba_straight[i + 1] = g_p;
-                rgba_straight[i + 2] = b_p;
-                rgba_straight[i + 3] = 255;
-            } else {
-                let inv = 255.0 / a as f32;
-                rgba_straight[i] = (r_p as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                rgba_straight[i + 1] = (g_p as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                rgba_straight[i + 2] = (b_p as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                rgba_straight[i + 3] = a;
+    for style in &crosshair.layers {
+        if style.shape == CrosshairShape::CustomImage {
+            let mut pixmap = Pixmap::new(CANVAS_SIZE, CANVAS_SIZE).expect("valid pixmap size");
+            draw_custom_image(&mut pixmap, center, center, style, image_cache);
+            for (px, src) in pixmap.data().chunks(4).enumerate() {
+                let a = src[3] as f32 / 255.0;
+                if a > 0.0 {
+                    for (d, s) in fills[px].iter_mut().zip(src) {
+                        *d = *d * (1.0 - a) + *s as f32 / 255.0;
+                    }
+                    covered[px] += (1.0 - covered[px]) * a;
+                }
+            }
+        } else {
+            let mask = vector_mask(style, center, 0.0);
+            let color = premultiply(style.color, style.opacity);
+            for px in 0..fills.len() {
+                let m = alpha_at(&mask, px * 4);
+                if m > 0.0 {
+                    cover(&mut fills[px], color, m);
+                    covered[px] += (1.0 - covered[px]) * m;
+                }
             }
         }
-        (bgra_premul, rgba_straight)
-    } else {
-        composite_vector_crosshair(size, cx, cy, style)
-    };
+    }
+
+    // Keep outlines strictly outside every layer's fill so they never bleed underneath
+    // translucent fills or cut through a neighbouring layer.
+    let mut outlines: Vec<Premul> = vec![[0.0; 4]; len / 4];
+    for style in &crosshair.layers {
+        if style.shape == CrosshairShape::CustomImage
+            || !style.outline_enabled
+            || style.outline_thickness <= 0.05
+        {
+            continue;
+        }
+        let mask = vector_mask(style, center, style.outline_thickness);
+        let color = premultiply(style.outline_color, style.opacity);
+        for px in 0..outlines.len() {
+            let outside = alpha_at(&mask, px * 4) - covered[px];
+            if outside > 0.0 {
+                cover(&mut outlines[px], color, outside);
+            }
+        }
+    }
+
+    let mut bgra_premul = vec![0u8; len];
+    let mut rgba_straight = vec![0u8; len];
+    for px in 0..fills.len() {
+        let [r, g, b, a] = std::array::from_fn(|c| fills[px][c] + outlines[px][c]);
+        let a = a.min(1.0);
+        let a_u8 = (a * 255.0).round() as u8;
+        if a_u8 == 0 {
+            continue;
+        }
+        let i = px * 4;
+
+        // Premultiplied BGRA for Win32 UpdateLayeredWindow (R,G,B <= A required)
+        let max_ch = a_u8 as f32;
+        let premul = |v: f32| (v * 255.0).round().clamp(0.0, max_ch) as u8;
+        bgra_premul[i..i + 4].copy_from_slice(&[premul(b), premul(g), premul(r), a_u8]);
+
+        // Straight RGBA for egui preview texture
+        let straight = |v: f32| (v / a * 255.0).round().clamp(0.0, 255.0) as u8;
+        rgba_straight[i..i + 4].copy_from_slice(&[straight(r), straight(g), straight(b), a_u8]);
+    }
 
     RenderedCrosshair {
-        width: size,
-        height: size,
+        width: CANVAS_SIZE,
+        height: CANVAS_SIZE,
         bgra_premul,
         rgba_straight,
     }
@@ -683,7 +645,7 @@ mod tests {
                 shape,
                 ..CrosshairStyle::default()
             };
-            let rendered = render_crosshair(&style, &mut cache);
+            let rendered = render_crosshair(&style.into(), &mut cache);
             assert_eq!(rendered.width, CANVAS_SIZE);
             assert_eq!(rendered.height, CANVAS_SIZE);
             assert_eq!(rendered.bgra_premul.len(), (CANVAS_SIZE * CANVAS_SIZE * 4) as usize);
@@ -711,7 +673,7 @@ mod tests {
             center_dot_shape: DotShape::Square,
             ..CrosshairStyle::default()
         };
-        let rendered = render_crosshair(&style, &mut cache);
+        let rendered = render_crosshair(&style.into(), &mut cache);
 
         // Center pixel (inside the 8x8 square at 124..132): must be pure #FF00FF at 50% alpha,
         // NOT darkened or double-blended with the black outline underneath.
@@ -741,7 +703,7 @@ mod tests {
             center_dot_shape: DotShape::Square,
             ..CrosshairStyle::default()
         };
-        let rendered = render_crosshair(&style, &mut cache);
+        let rendered = render_crosshair(&style.into(), &mut cache);
 
         // Inside must be completely transparent (hollow), not filled with the outline color
         assert_eq!(pixel_at(&rendered, 128, 128), [0, 0, 0, 0]);
@@ -765,7 +727,7 @@ mod tests {
             rounded_caps: false,
             ..CrosshairStyle::default()
         };
-        let rendered = render_crosshair(&style, &mut cache);
+        let rendered = render_crosshair(&style.into(), &mut cache);
 
         // Arm pixel and center intersection must both have identical 50% alpha
         let arm_px = pixel_at(&rendered, 134, 128);
@@ -777,5 +739,28 @@ mod tests {
         for px in rendered.bgra_premul.chunks_exact(4) {
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
         }
+    }
+
+    #[test]
+    fn outline_of_one_layer_does_not_cut_through_another() {
+        let mut cache = CustomImageCache::default();
+        let dot = |size: f32, color: [u8; 4]| CrosshairStyle {
+            shape: CrosshairShape::Dot,
+            color,
+            outline_thickness: 3.0,
+            outline_color: [0, 0, 0, 255],
+            center_dot_size: size,
+            center_dot_shape: DotShape::Square,
+            ..CrosshairStyle::default()
+        };
+        let crosshair = Crosshair {
+            layers: vec![dot(20.0, [255, 0, 0, 255]), dot(8.0, [0, 255, 0, 255])],
+        };
+        let rendered = render_crosshair(&crosshair, &mut cache);
+
+        // Later layer on top, no black ring between the two, outline only outside both
+        assert_eq!(pixel_at(&rendered, 128, 128), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&rendered, 122, 128), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&rendered, 116, 128), [0, 0, 0, 255]);
     }
 }

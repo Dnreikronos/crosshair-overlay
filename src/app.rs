@@ -1,6 +1,6 @@
 use crate::model::{
-    builtin_presets, format_hex_color, parse_hex_color, AppConfig, CrosshairShape, CrosshairStyle,
-    DotShape, HotkeyConfig, HOTKEY_CHOICES,
+    builtin_presets, format_hex_color, parse_hex_color, AppConfig, CrosshairShape,
+    CrosshairStyle, DotShape, HotkeyConfig, HOTKEY_CHOICES, MAX_LAYERS,
 };
 use crate::monitors::{enumerate_monitors, resolve_monitor, MonitorInfo};
 use crate::overlay::{OverlayEvent, OverlayHandle};
@@ -63,6 +63,7 @@ pub struct CrosshairApp {
     active_tab: ActiveTab,
     preview_bg: PreviewBg,
     preview_zoom_2x: bool,
+    active_layer: usize,
     new_preset_name: String,
     color_hex_input: String,
     outline_hex_input: String,
@@ -86,8 +87,8 @@ impl CrosshairApp {
         config.infer_active_preset_if_unset();
 
         let draft_hotkey = config.hotkey.clone();
-        let color_hex_input = format_hex_color(config.style.color, true);
-        let outline_hex_input = format_hex_color(config.style.outline_color, true);
+        let color_hex_input = format_hex_color(config.style.layers[0].color, true);
+        let outline_hex_input = format_hex_color(config.style.layers[0].outline_color, true);
         Self {
             config,
             monitors,
@@ -99,6 +100,7 @@ impl CrosshairApp {
             active_tab: ActiveTab::Designer,
             preview_bg: PreviewBg::MidGrid,
             preview_zoom_2x: true,
+            active_layer: 0,
             new_preset_name: String::new(),
             color_hex_input,
             outline_hex_input,
@@ -109,9 +111,12 @@ impl CrosshairApp {
         }
     }
 
-    fn sync_hex_inputs_from_style(&mut self) {
-        self.color_hex_input = format_hex_color(self.config.style.color, true);
-        self.outline_hex_input = format_hex_color(self.config.style.outline_color, true);
+    /// Call after switching layers or replacing the style, which may have fewer layers.
+    fn sync_inputs_from_style(&mut self) {
+        self.active_layer = self.active_layer.min(self.config.style.layers.len() - 1);
+        let layer = &self.config.style.layers[self.active_layer];
+        self.color_hex_input = format_hex_color(layer.color, true);
+        self.outline_hex_input = format_hex_color(layer.outline_color, true);
     }
 
     fn current_center(&self) -> (i32, i32) {
@@ -729,7 +734,7 @@ impl CrosshairApp {
                                     .clicked()
                             {
                                 if let Some(name) = self.config.apply_custom_preset(idx) {
-                                    self.sync_hex_inputs_from_style();
+                                    self.sync_inputs_from_style();
                                     self.sync_overlay(true);
                                     self.set_status(format!("Reverted to \"{name}\""));
                                 }
@@ -782,31 +787,88 @@ impl CrosshairApp {
             });
     }
 
+    fn ui_layers(&mut self, ui: &mut egui::Ui) {
+        section_header(ui, "Layers");
+        let selected = self.active_layer;
+        let mut select = None;
+        ui.horizontal_wrapped(|ui| {
+            for (idx, layer) in self.config.style.layers.iter().enumerate() {
+                let text = format!("{}. {}", idx + 1, layer.shape.label());
+                if choice_button(ui, idx == selected, text) {
+                    select = Some(idx);
+                }
+            }
+        });
+        if let Some(idx) = select {
+            self.active_layer = idx;
+            self.sync_inputs_from_style();
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let layers = &mut self.config.style.layers;
+            let selected = self.active_layer;
+            let count = layers.len();
+            let small = |text: &str| egui::Button::new(text.to_owned()).small();
+            let mut target = None;
+
+            if ui
+                .add_enabled(count < MAX_LAYERS, small("Add Layer"))
+                .on_hover_text("Later layers are drawn on top of earlier ones")
+                .clicked()
+            {
+                let color = layers[selected].color;
+                layers.push(CrosshairStyle {
+                    color,
+                    ..CrosshairStyle::default()
+                });
+                target = Some(count);
+            }
+            if ui
+                .add_enabled(selected > 0, small("Move Down"))
+                .on_hover_text("Draw this layer earlier, below its neighbour")
+                .clicked()
+            {
+                layers.swap(selected, selected - 1);
+                target = Some(selected - 1);
+            }
+            if ui
+                .add_enabled(selected + 1 < count, small("Move Up"))
+                .on_hover_text("Draw this layer later, above its neighbour")
+                .clicked()
+            {
+                layers.swap(selected, selected + 1);
+                target = Some(selected + 1);
+            }
+            if ui.add_enabled(count > 1, small("Remove")).clicked() {
+                layers.remove(selected);
+                target = Some(selected.saturating_sub(1));
+            }
+
+            if let Some(target) = target {
+                self.active_layer = target;
+                self.sync_inputs_from_style();
+                self.sync_overlay(true);
+            }
+        });
+    }
+
     fn ui_designer_tab(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
 
         self.ui_active_preset_bar(ui);
         ui.add_space(10.0);
+        self.ui_layers(ui);
+        ui.add_space(12.0);
+        let layer = self.active_layer;
 
         // Shape selector
         section_header(ui, "Shape");
         ui.horizontal_wrapped(|ui| {
             for &shape in CrosshairShape::ALL {
-                let selected = self.config.style.shape == shape;
-                let btn = egui::Button::new(
-                    RichText::new(shape.label()).color(if selected {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_rgb(195, 205, 220)
-                    }),
-                )
-                .fill(if selected {
-                    Color32::from_rgb(0, 140, 115)
-                } else {
-                    Color32::from_rgb(38, 44, 56)
-                });
-                if ui.add(btn).clicked() {
-                    self.config.style.shape = shape;
+                let selected = self.config.style.layers[layer].shape == shape;
+                if choice_button(ui, selected, shape.label()) {
+                    self.config.style.layers[layer].shape = shape;
                     changed = true;
                 }
             }
@@ -814,7 +876,7 @@ impl CrosshairApp {
 
         ui.add_space(12.0);
 
-        if self.config.style.shape == CrosshairShape::CustomImage {
+        if self.config.style.layers[layer].shape == CrosshairShape::CustomImage {
             section_header(ui, "Custom Image (PNG / WebP / JPG / ICO)");
             ui.horizontal(|ui| {
                 if ui.button("Browse Image...").clicked() {
@@ -822,22 +884,25 @@ impl CrosshairApp {
                         .add_filter("Images", &["png", "webp", "jpg", "jpeg", "bmp", "ico"])
                         .pick_file()
                     {
-                        self.config.style.custom_image_path = Some(path.to_string_lossy().into_owned());
+                        self.config.style.layers[layer].custom_image_path = Some(path.to_string_lossy().into_owned());
                         changed = true;
                     }
                 }
-                if self.config.style.custom_image_path.is_some() && ui.button("Clear").clicked() {
-                    self.config.style.custom_image_path = None;
+                if self.config.style.layers[layer].custom_image_path.is_some() && ui.button("Clear").clicked() {
+                    self.config.style.layers[layer].custom_image_path = None;
                     changed = true;
                 }
             });
 
-            if let Some(path) = &self.config.style.custom_image_path {
+            if let Some(path) = &self.config.style.layers[layer].custom_image_path {
                 let display = std::path::Path::new(path)
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.clone());
                 ui.label(RichText::new(format!("File: {display}")).small().color(MUTED_TEXT));
+                if let Some(err) = self.image_cache.error_for(path) {
+                    ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 110, 110)));
+                }
             } else {
                 ui.label(
                     RichText::new("Pick any transparent PNG crosshair image from your PC.")
@@ -846,9 +911,6 @@ impl CrosshairApp {
                 );
             }
 
-            if let Some(err) = &self.image_cache.last_error {
-                ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 110, 110)));
-            }
 
             ui.add_space(8.0);
             egui::Grid::new("custom_img_grid")
@@ -857,14 +919,14 @@ impl CrosshairApp {
                 .show(ui, |ui| {
                     ui.label("Size (px)");
                     changed |= ui
-                        .add(egui::Slider::new(&mut self.config.style.custom_image_size, 8.0..=240.0).step_by(1.0))
+                        .add(egui::Slider::new(&mut self.config.style.layers[layer].custom_image_size, 8.0..=240.0).step_by(1.0))
                         .changed();
                     ui.end_row();
 
                     ui.label("Opacity");
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut self.config.style.opacity, 0.05..=1.0)
+                            egui::Slider::new(&mut self.config.style.layers[layer].opacity, 0.05..=1.0)
                                 .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                         )
                         .changed();
@@ -874,13 +936,13 @@ impl CrosshairApp {
                     ui.horizontal(|ui| {
                         changed |= ui
                             .add(
-                                egui::Slider::new(&mut self.config.style.rotation_deg, 0.0..=360.0)
+                                egui::Slider::new(&mut self.config.style.layers[layer].rotation_deg, 0.0..=360.0)
                                     .suffix("°")
                                     .step_by(1.0),
                             )
                             .changed();
                         if ui.small_button("0°").clicked() {
-                            self.config.style.rotation_deg = 0.0;
+                            self.config.style.layers[layer].rotation_deg = 0.0;
                             changed = true;
                         }
                     });
@@ -889,24 +951,24 @@ impl CrosshairApp {
                     ui.label("Recolor / Tint");
                     ui.horizontal(|ui| {
                         changed |= ui
-                            .checkbox(&mut self.config.style.custom_image_tint_enabled, "Apply tint")
+                            .checkbox(&mut self.config.style.layers[layer].custom_image_tint_enabled, "Apply tint")
                             .changed();
-                        if self.config.style.custom_image_tint_enabled {
+                        if self.config.style.layers[layer].custom_image_tint_enabled {
                             let mut rgb = [
-                                self.config.style.color[0],
-                                self.config.style.color[1],
-                                self.config.style.color[2],
+                                self.config.style.layers[layer].color[0],
+                                self.config.style.layers[layer].color[1],
+                                self.config.style.layers[layer].color[2],
                             ];
                             if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                self.config.style.color = [rgb[0], rgb[1], rgb[2], 255];
+                                self.config.style.layers[layer].color = [rgb[0], rgb[1], rgb[2], 255];
                                 self.color_hex_input =
-                                    format_hex_color(self.config.style.color, false);
+                                    format_hex_color(self.config.style.layers[layer].color, false);
                                 changed = true;
                             }
                             if hex_color_input(
                                 ui,
                                 &mut self.color_hex_input,
-                                &mut self.config.style.color,
+                                &mut self.config.style.layers[layer].color,
                                 false,
                             ) {
                                 changed = true;
@@ -926,16 +988,16 @@ impl CrosshairApp {
         section_header(ui, "Color & Opacity");
         ui.horizontal_wrapped(|ui| {
             if ui
-                .color_edit_button_srgba_unmultiplied(&mut self.config.style.color)
+                .color_edit_button_srgba_unmultiplied(&mut self.config.style.layers[layer].color)
                 .changed()
             {
-                self.color_hex_input = format_hex_color(self.config.style.color, true);
+                self.color_hex_input = format_hex_color(self.config.style.layers[layer].color, true);
                 changed = true;
             }
             if hex_color_input(
                 ui,
                 &mut self.color_hex_input,
-                &mut self.config.style.color,
+                &mut self.config.style.layers[layer].color,
                 true,
             ) {
                 changed = true;
@@ -943,7 +1005,7 @@ impl CrosshairApp {
             ui.add_space(4.0);
             for (name, rgba) in QUICK_COLORS {
                 let sw = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], 255);
-                let is_cur = self.config.style.color[0..3] == rgba[0..3];
+                let is_cur = self.config.style.layers[layer].color[0..3] == rgba[0..3];
                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
                 ui.painter().rect_filled(rect, CornerRadius::same(4), sw);
                 let border = if is_cur {
@@ -954,7 +1016,7 @@ impl CrosshairApp {
                 ui.painter()
                     .rect_stroke(rect, CornerRadius::same(4), border, StrokeKind::Inside);
                 if resp.on_hover_text(*name).clicked() {
-                    self.config.style.color = *rgba;
+                    self.config.style.layers[layer].color = *rgba;
                     self.color_hex_input = format_hex_color(*rgba, true);
                     changed = true;
                 }
@@ -968,7 +1030,7 @@ impl CrosshairApp {
                 ui.label("Opacity");
                 changed |= ui
                     .add(
-                        egui::Slider::new(&mut self.config.style.opacity, 0.05..=1.0)
+                        egui::Slider::new(&mut self.config.style.layers[layer].opacity, 0.05..=1.0)
                             .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                     )
                     .changed();
@@ -978,12 +1040,11 @@ impl CrosshairApp {
         ui.add_space(12.0);
 
         // Geometry
-        let shape = self.config.style.shape;
+        let shape = self.config.style.layers[layer].shape;
         let uses_length = matches!(
             shape,
             CrosshairShape::Cross
                 | CrosshairShape::TShape
-                | CrosshairShape::CrossCircle
                 | CrosshairShape::Diagonal
                 | CrosshairShape::Chevron
                 | CrosshairShape::Bracket
@@ -993,14 +1054,10 @@ impl CrosshairApp {
             shape,
             CrosshairShape::Cross
                 | CrosshairShape::TShape
-                | CrosshairShape::CrossCircle
                 | CrosshairShape::Diagonal
                 | CrosshairShape::Chevron
         );
-        let uses_radius = matches!(
-            shape,
-            CrosshairShape::Circle | CrosshairShape::CrossCircle | CrosshairShape::Bracket
-        );
+        let uses_radius = matches!(shape, CrosshairShape::Circle | CrosshairShape::Bracket);
 
         section_header(ui, "Dimensions & Geometry");
         egui::Grid::new("geometry_grid")
@@ -1016,7 +1073,7 @@ impl CrosshairApp {
                     ui.label(lbl);
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut self.config.style.length, 2.0..=60.0)
+                            egui::Slider::new(&mut self.config.style.layers[layer].length, 2.0..=60.0)
                                 .suffix(" px")
                                 .step_by(0.5),
                         )
@@ -1028,7 +1085,7 @@ impl CrosshairApp {
                     ui.label("Thickness");
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut self.config.style.thickness, 1.0..=16.0)
+                            egui::Slider::new(&mut self.config.style.layers[layer].thickness, 1.0..=16.0)
                                 .suffix(" px")
                                 .step_by(0.5),
                         )
@@ -1040,7 +1097,7 @@ impl CrosshairApp {
                     ui.label("Center Gap");
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut self.config.style.gap, 0.0..=40.0)
+                            egui::Slider::new(&mut self.config.style.layers[layer].gap, 0.0..=40.0)
                                 .suffix(" px")
                                 .step_by(0.5),
                         )
@@ -1057,7 +1114,7 @@ impl CrosshairApp {
                     ui.label(lbl);
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut self.config.style.circle_radius, 4.0..=80.0)
+                            egui::Slider::new(&mut self.config.style.layers[layer].circle_radius, 4.0..=80.0)
                                 .suffix(" px")
                                 .step_by(0.5),
                         )
@@ -1069,13 +1126,13 @@ impl CrosshairApp {
                 ui.horizontal(|ui| {
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut self.config.style.rotation_deg, 0.0..=360.0)
+                            egui::Slider::new(&mut self.config.style.layers[layer].rotation_deg, 0.0..=360.0)
                                 .suffix("°")
                                 .step_by(1.0),
                         )
                         .changed();
                     if ui.small_button("0°").clicked() {
-                        self.config.style.rotation_deg = 0.0;
+                        self.config.style.layers[layer].rotation_deg = 0.0;
                         changed = true;
                     }
                 });
@@ -1084,7 +1141,7 @@ impl CrosshairApp {
                 if uses_thickness && shape != CrosshairShape::Circle {
                     ui.label("Line Caps");
                     changed |= ui
-                        .checkbox(&mut self.config.style.rounded_caps, "Rounded ends")
+                        .checkbox(&mut self.config.style.layers[layer].rounded_caps, "Rounded ends")
                         .changed();
                     ui.end_row();
                 }
@@ -1101,16 +1158,16 @@ impl CrosshairApp {
                 if shape != CrosshairShape::Dot {
                     ui.label("Show Center Dot");
                     changed |= ui
-                        .checkbox(&mut self.config.style.center_dot, "Enabled")
+                        .checkbox(&mut self.config.style.layers[layer].center_dot, "Enabled")
                         .changed();
                     ui.end_row();
                 }
 
-                if shape == CrosshairShape::Dot || self.config.style.center_dot {
+                if shape == CrosshairShape::Dot || self.config.style.layers[layer].center_dot {
                     ui.label("Dot Size");
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut self.config.style.center_dot_size, 1.5..=24.0)
+                            egui::Slider::new(&mut self.config.style.layers[layer].center_dot_size, 1.5..=24.0)
                                 .suffix(" px")
                                 .step_by(0.5),
                         )
@@ -1121,10 +1178,10 @@ impl CrosshairApp {
                     ui.horizontal(|ui| {
                         for ds in [DotShape::Circle, DotShape::Square] {
                             if ui
-                                .selectable_label(self.config.style.center_dot_shape == ds, ds.label())
+                                .selectable_label(self.config.style.layers[layer].center_dot_shape == ds, ds.label())
                                 .clicked()
                             {
-                                self.config.style.center_dot_shape = ds;
+                                self.config.style.layers[layer].center_dot_shape = ds;
                                 changed = true;
                             }
                         }
@@ -1143,15 +1200,15 @@ impl CrosshairApp {
             .show(ui, |ui| {
                 ui.label("Outline");
                 changed |= ui
-                    .checkbox(&mut self.config.style.outline_enabled, "Enabled")
+                    .checkbox(&mut self.config.style.layers[layer].outline_enabled, "Enabled")
                     .changed();
                 ui.end_row();
 
-                if self.config.style.outline_enabled {
+                if self.config.style.layers[layer].outline_enabled {
                     ui.label("Outline Width");
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut self.config.style.outline_thickness, 0.5..=6.0)
+                            egui::Slider::new(&mut self.config.style.layers[layer].outline_thickness, 0.5..=6.0)
                                 .suffix(" px")
                                 .step_by(0.25),
                         )
@@ -1162,18 +1219,18 @@ impl CrosshairApp {
                     ui.horizontal(|ui| {
                         if ui
                             .color_edit_button_srgba_unmultiplied(
-                                &mut self.config.style.outline_color,
+                                &mut self.config.style.layers[layer].outline_color,
                             )
                             .changed()
                         {
                             self.outline_hex_input =
-                                format_hex_color(self.config.style.outline_color, true);
+                                format_hex_color(self.config.style.layers[layer].outline_color, true);
                             changed = true;
                         }
                         if hex_color_input(
                             ui,
                             &mut self.outline_hex_input,
-                            &mut self.config.style.outline_color,
+                            &mut self.config.style.layers[layer].outline_color,
                             true,
                         ) {
                             changed = true;
@@ -1184,9 +1241,9 @@ impl CrosshairApp {
             });
 
         ui.add_space(12.0);
-        if ui.button("Reset Style to Default").clicked() {
-            self.config.style = CrosshairStyle::default();
-            self.sync_hex_inputs_from_style();
+        if ui.button("Reset Layer to Default").clicked() {
+            self.config.style.layers[layer] = CrosshairStyle::default();
+            self.sync_inputs_from_style();
             changed = true;
         }
 
@@ -1253,16 +1310,12 @@ impl CrosshairApp {
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let sw = Color32::from_rgba_unmultiplied(
-                                preset.style.color[0],
-                                preset.style.color[1],
-                                preset.style.color[2],
-                                255,
-                            );
+                            let [red, green, blue, _] = preset.style.layers[0].color;
+                            let sw = Color32::from_rgb(red, green, blue);
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                             ui.painter().rect_filled(r, CornerRadius::same(3), sw);
                             ui.label(RichText::new(&preset.name).strong());
-                            ui.label(RichText::new(preset.style.shape.label()).small().color(MUTED_TEXT));
+                            ui.label(RichText::new(preset.style.summary()).small().color(MUTED_TEXT));
 
                             if is_active {
                                 let (badge_text, badge_color) = if differs {
@@ -1314,7 +1367,7 @@ impl CrosshairApp {
 
             if let Some(idx) = apply_idx {
                 if let Some(name) = self.config.apply_custom_preset(idx) {
-                    self.sync_hex_inputs_from_style();
+                    self.sync_inputs_from_style();
                     self.sync_overlay(true);
                     self.set_status(format!("Loaded preset \"{name}\""));
                 }
@@ -1343,22 +1396,18 @@ impl CrosshairApp {
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let sw = Color32::from_rgba_unmultiplied(
-                            preset.style.color[0],
-                            preset.style.color[1],
-                            preset.style.color[2],
-                            255,
-                        );
+                        let [red, green, blue, _] = preset.style.layers[0].color;
+                        let sw = Color32::from_rgb(red, green, blue);
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                         ui.painter().rect_filled(r, CornerRadius::same(3), sw);
                         ui.label(RichText::new(&preset.name).strong());
-                        ui.label(RichText::new(preset.style.shape.label()).small().color(MUTED_TEXT));
+                        ui.label(RichText::new(preset.style.summary()).small().color(MUTED_TEXT));
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.small_button("Apply").clicked() {
                                 self.config.style = preset.style.clone();
                                 self.config.active_preset = None;
-                                self.sync_hex_inputs_from_style();
+                                self.sync_inputs_from_style();
                                 self.sync_overlay(true);
                                 self.set_status(format!("Loaded preset \"{}\"", preset.name));
                             }
@@ -1529,6 +1578,16 @@ fn hex_color_input(
         *text_buf = format_hex_color(*rgba, include_alpha_if_not_opaque);
     }
     changed
+}
+
+fn choice_button(ui: &mut egui::Ui, selected: bool, text: impl Into<String>) -> bool {
+    let (text_color, fill) = if selected {
+        (Color32::WHITE, Color32::from_rgb(0, 140, 115))
+    } else {
+        (Color32::from_rgb(195, 205, 220), Color32::from_rgb(38, 44, 56))
+    };
+    ui.add(egui::Button::new(RichText::new(text).color(text_color)).fill(fill))
+        .clicked()
 }
 
 fn section_header(ui: &mut egui::Ui, text: &str) {

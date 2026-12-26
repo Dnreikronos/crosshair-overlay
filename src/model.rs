@@ -6,7 +6,6 @@ pub enum CrosshairShape {
     TShape,
     Dot,
     Circle,
-    CrossCircle,
     Diagonal,
     Chevron,
     Bracket,
@@ -19,7 +18,6 @@ impl CrosshairShape {
         CrosshairShape::TShape,
         CrosshairShape::Dot,
         CrosshairShape::Circle,
-        CrosshairShape::CrossCircle,
         CrosshairShape::Diagonal,
         CrosshairShape::Chevron,
         CrosshairShape::Bracket,
@@ -32,7 +30,6 @@ impl CrosshairShape {
             CrosshairShape::TShape => "T-Shape",
             CrosshairShape::Dot => "Center Dot",
             CrosshairShape::Circle => "Circle",
-            CrosshairShape::CrossCircle => "Cross + Circle",
             CrosshairShape::Diagonal => "Diagonal (X)",
             CrosshairShape::Chevron => "Chevron (^)",
             CrosshairShape::Bracket => "Brackets [ ]",
@@ -56,7 +53,9 @@ impl DotShape {
     }
 }
 
+/// One layer of a crosshair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CrosshairStyle {
     pub shape: CrosshairShape,
     /// Primary RGBA color (0..=255 per channel).
@@ -69,7 +68,7 @@ pub struct CrosshairStyle {
     pub thickness: f32,
     /// Distance from center to start of lines/arms in pixels.
     pub gap: f32,
-    /// Radius used for Circle, CrossCircle, and Bracket shapes.
+    /// Radius used for Circle and Bracket shapes.
     pub circle_radius: f32,
     /// Rotation angle in degrees.
     pub rotation_deg: f32,
@@ -113,6 +112,71 @@ impl Default for CrosshairStyle {
             custom_image_size: 48.0,
             custom_image_tint_enabled: false,
         }
+    }
+}
+
+pub const MAX_LAYERS: usize = 8;
+
+/// A full crosshair: one or more layers, drawn first to last. Never empty.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "serde_json::Value", into = "Vec<CrosshairStyle>")]
+pub struct Crosshair {
+    pub layers: Vec<CrosshairStyle>,
+}
+
+impl Default for Crosshair {
+    fn default() -> Self {
+        CrosshairStyle::default().into()
+    }
+}
+
+impl From<CrosshairStyle> for Crosshair {
+    fn from(layer: CrosshairStyle) -> Self {
+        Self {
+            layers: vec![layer],
+        }
+    }
+}
+
+impl From<Crosshair> for Vec<CrosshairStyle> {
+    fn from(crosshair: Crosshair) -> Self {
+        crosshair.layers
+    }
+}
+
+impl TryFrom<serde_json::Value> for Crosshair {
+    type Error = serde_json::Error;
+
+    /// Also reads configs from before layers existed: a single style object, possibly using the
+    /// removed `CrossCircle` shape, which becomes a circle layer and a cross layer.
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        let raw_layers = match value {
+            serde_json::Value::Array(list) => list,
+            single => vec![single],
+        };
+        let mut layers = Vec::new();
+        for mut raw in raw_layers {
+            if raw.get("shape").is_some_and(|s| s == "CrossCircle") {
+                let mut ring = raw.clone();
+                ring["shape"] = "Circle".into();
+                ring["center_dot"] = false.into();
+                layers.push(serde_json::from_value(ring)?);
+                raw["shape"] = "Cross".into();
+            }
+            layers.push(serde_json::from_value(raw)?);
+        }
+        if layers.is_empty() {
+            return Ok(Self::default());
+        }
+        layers.truncate(MAX_LAYERS);
+        Ok(Self { layers })
+    }
+}
+
+impl Crosshair {
+    pub fn summary(&self) -> String {
+        let labels: Vec<_> = self.layers.iter().map(|l| l.shape.label()).collect();
+        labels.join(" + ")
     }
 }
 
@@ -194,24 +258,24 @@ pub fn vk_code_label(vk: u32) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Preset {
     pub name: String,
-    pub style: CrosshairStyle,
+    pub style: Crosshair,
     #[serde(default)]
     pub builtin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub overlay_enabled: bool,
     /// Windows display device name, e.g. `\\.\DISPLAY1`. `None` uses the primary monitor.
     pub selected_monitor: Option<String>,
     pub offset_x: i32,
     pub offset_y: i32,
-    pub style: CrosshairStyle,
+    pub style: Crosshair,
     pub hotkey: HotkeyConfig,
     pub minimize_to_tray_on_close: bool,
     pub keep_on_top_reinforce: bool,
     pub custom_presets: Vec<Preset>,
-    #[serde(default)]
     pub active_preset: Option<String>,
 }
 
@@ -222,7 +286,7 @@ impl Default for AppConfig {
             selected_monitor: None,
             offset_x: 0,
             offset_y: 0,
-            style: CrosshairStyle::default(),
+            style: Crosshair::default(),
             hotkey: HotkeyConfig::default(),
             minimize_to_tray_on_close: true,
             keep_on_top_reinforce: true,
@@ -338,7 +402,8 @@ pub fn builtin_presets() -> Vec<Preset> {
                 outline_color: [0, 0, 0, 230],
                 center_dot: false,
                 ..CrosshairStyle::default()
-            },
+            }
+            .into(),
         },
         Preset {
             name: "CS2 Classic Green".into(),
@@ -354,7 +419,8 @@ pub fn builtin_presets() -> Vec<Preset> {
                 outline_color: [0, 0, 0, 200],
                 center_dot: false,
                 ..CrosshairStyle::default()
-            },
+            }
+            .into(),
         },
         Preset {
             name: "Precision Dot".into(),
@@ -369,7 +435,8 @@ pub fn builtin_presets() -> Vec<Preset> {
                 outline_thickness: 1.5,
                 outline_color: [0, 0, 0, 240],
                 ..CrosshairStyle::default()
-            },
+            }
+            .into(),
         },
         Preset {
             name: "T-Style Yellow".into(),
@@ -386,24 +453,36 @@ pub fn builtin_presets() -> Vec<Preset> {
                 center_dot: true,
                 center_dot_size: 2.0,
                 ..CrosshairStyle::default()
-            },
+            }
+            .into(),
         },
         Preset {
             name: "Tactical Ring".into(),
             builtin: true,
-            style: CrosshairStyle {
-                shape: CrosshairShape::CrossCircle,
-                color: [255, 255, 255, 255],
-                length: 7.0,
-                thickness: 1.8,
-                gap: 10.0,
-                circle_radius: 13.0,
-                outline_enabled: true,
-                outline_thickness: 1.2,
-                outline_color: [0, 0, 0, 200],
-                center_dot: true,
-                center_dot_size: 2.0,
-                ..CrosshairStyle::default()
+            style: Crosshair {
+                layers: vec![
+                    CrosshairStyle {
+                        shape: CrosshairShape::Circle,
+                        color: [255, 255, 255, 255],
+                        thickness: 1.8,
+                        circle_radius: 13.0,
+                        outline_thickness: 1.2,
+                        outline_color: [0, 0, 0, 200],
+                        ..CrosshairStyle::default()
+                    },
+                    CrosshairStyle {
+                        shape: CrosshairShape::Cross,
+                        color: [255, 255, 255, 255],
+                        length: 7.0,
+                        thickness: 1.8,
+                        gap: 10.0,
+                        outline_thickness: 1.2,
+                        outline_color: [0, 0, 0, 200],
+                        center_dot: true,
+                        center_dot_size: 2.0,
+                        ..CrosshairStyle::default()
+                    },
+                ],
             },
         },
         Preset {
@@ -421,7 +500,8 @@ pub fn builtin_presets() -> Vec<Preset> {
                 center_dot: false,
                 rounded_caps: false,
                 ..CrosshairStyle::default()
-            },
+            }
+            .into(),
         },
         Preset {
             name: "Shotgun Brackets".into(),
@@ -438,7 +518,8 @@ pub fn builtin_presets() -> Vec<Preset> {
                 center_dot: true,
                 center_dot_size: 2.5,
                 ..CrosshairStyle::default()
-            },
+            }
+            .into(),
         },
         Preset {
             name: "gen".into(),
@@ -453,7 +534,8 @@ pub fn builtin_presets() -> Vec<Preset> {
                 center_dot_size: 10.5,
                 center_dot_shape: DotShape::Circle,
                 ..CrosshairStyle::default()
-            },
+            }
+            .into(),
         },
         Preset {
             name: "gen size 7".into(),
@@ -468,7 +550,8 @@ pub fn builtin_presets() -> Vec<Preset> {
                 center_dot_size: 7.0,
                 center_dot_shape: DotShape::Circle,
                 ..CrosshairStyle::default()
-            },
+            }
+            .into(),
         },
         Preset {
             name: "SQUARE".into(),
@@ -483,7 +566,8 @@ pub fn builtin_presets() -> Vec<Preset> {
                 center_dot_size: 4.0,
                 center_dot_shape: DotShape::Square,
                 ..CrosshairStyle::default()
-            },
+            }
+            .into(),
         },
     ]
 }
@@ -560,7 +644,8 @@ mod tests {
                 shape: CrosshairShape::TShape,
                 color: [255, 10, 80, 255],
                 ..CrosshairStyle::default()
-            },
+            }
+            .into(),
             builtin: false,
         });
 
@@ -572,7 +657,7 @@ mod tests {
     #[test]
     fn preset_edit_save_and_delete_workflow() {
         let mut cfg = AppConfig::default();
-        cfg.style.length = 14.0;
+        cfg.style.layers[0].length = 14.0;
 
         let (saved_name, updated) = cfg.save_or_create_preset("Main").expect("create preset");
         assert_eq!(saved_name, "Main");
@@ -580,13 +665,13 @@ mod tests {
         assert_eq!(cfg.active_preset.as_deref(), Some("Main"));
         assert!(!cfg.active_preset_is_modified());
 
-        cfg.style.length = 20.0;
+        cfg.style.layers[0].length = 20.0;
         assert!(cfg.active_preset_is_modified());
 
         let idx = cfg.active_preset_index().expect("active index");
         assert_eq!(cfg.save_current_to_preset(idx).as_deref(), Some("Main"));
         assert!(!cfg.active_preset_is_modified());
-        assert_eq!(cfg.custom_presets[0].style.length, 20.0);
+        assert_eq!(cfg.custom_presets[0].style.layers[0].length, 20.0);
 
         // Inference for configs saved before active_preset existed
         cfg.active_preset = None;
@@ -597,5 +682,23 @@ mod tests {
         assert_eq!(cfg.delete_custom_preset(0).as_deref(), Some("Main"));
         assert_eq!(cfg.active_preset, None);
     }
-}
 
+    #[test]
+    fn reads_config_from_before_layers() {
+        let style = r#"{"shape":"CrossCircle","color":[1,2,3,255],"center_dot":true,"gap":9.0}"#;
+        let json = format!(
+            r#"{{"offset_x":5,"style":{style},"custom_presets":[{{"name":"Old","style":{style}}}]}}"#
+        );
+        let cfg: AppConfig = serde_json::from_str(&json).expect("old config loads");
+
+        assert_eq!(cfg.offset_x, 5);
+        let layers = &cfg.style.layers;
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].shape, CrosshairShape::Circle);
+        assert!(!layers[0].center_dot);
+        assert_eq!(layers[1].shape, CrosshairShape::Cross);
+        assert!(layers[1].center_dot);
+        assert_eq!(layers[1].gap, 9.0);
+        assert_eq!(cfg.custom_presets[0].style, cfg.style);
+    }
+}
